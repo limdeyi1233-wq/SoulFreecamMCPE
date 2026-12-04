@@ -1,0 +1,21 @@
+# 构建产物
+build/
+build-*/
+*.levipack
+
+# 我拆包留下的参考文件（6MB 游戏库 + 符号表），别推上去
+reference/
+.tmp_bt/
+
+# IDE / 系统
+.vs/
+.idea/
+*.user
+.DS_Store
+
+# 本地反编译 / 扫描产物
+*.log
+decomp-*.txt
+_upload/
+ElytraSwap-src.zip
+libminecraftpe_FUN_0daa61ec.c
