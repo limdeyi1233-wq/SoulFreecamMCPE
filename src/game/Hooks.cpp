@@ -393,8 +393,8 @@ bool install_hooks() {
     auto &logger = MyMod::instance().getSelf().getLogger();
     gLastFrame = std::chrono::steady_clock::now();
 
-    gGetLocalPlayer = reinterpret_cast<GetLocalPlayerFn>(
-        pl::memory::resolveSignature(kSigClientInstanceGetLocalPlayer, kMinecraftLib));
+    // 注意：kSigClientInstanceGetLocalPlayer 会命中 5 个克隆函数，不可用。
+    // 现在改为用 LocalPlayer 的 vtable 在 ClientInstance 里认人，见 findLocalPlayer。
 
     gAddrClientUpdate = pl::memory::resolveSignature(kSigClientInstanceUpdate, kMinecraftLib);
     if (gAddrClientUpdate != 0) {
@@ -456,7 +456,8 @@ namespace {
 // 看不到这行字 = 每帧 hook 没挂上（签名没命中）。
 void update_hud() {
     static int tick = 0;
-    if (++tick % 20) return;
+    static char last1[160] = {0}, last2[160] = {0}, last3[160] = {0};
+    if (++tick % 60) return;
 
     char line1[160];
     char line2[160];
