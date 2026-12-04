@@ -54,6 +54,17 @@ if(ANDROID)
         lunasvg::lunasvg
     )
 
+    # 日志那句 __android_log_print 是 SDK 头文件里直接调的。
+    # SDK 自己也 find_library(log) 了，但那是 PRIVATE，而且它是在子目录里
+    # 设的变量，父作用域看不到，所以这里必须自己找一遍再链上，
+    # 否则链接期报：undefined symbol: __android_log_print
+    find_library(elytra-log-lib log REQUIRED)
+    find_library(elytra-android-lib android REQUIRED)
+    target_link_libraries(elytra_swap PRIVATE
+        ${elytra-log-lib}
+        ${elytra-android-lib}
+    )
+
     target_compile_options(elytra_swap PRIVATE -Wall -Wextra -fvisibility=hidden)
 
     set_target_properties(elytra_swap PROPERTIES PREFIX "lib" OUTPUT_NAME "elytra_swap")
