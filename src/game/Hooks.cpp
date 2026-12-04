@@ -431,24 +431,43 @@ void update_hud() {
     static int tick = 0;
     if (++tick % 20) return;
 
-    char line[160];
-    std::snprintf(line, sizeof(line), "ES c:%d p:%d fc:%d cam:%.1f %.1f %.1f",
-                  gAddrClientUpdate ? 1 : 0, gAddrPerspective ? 1 : 0,
-                  gOverrideCam.load(std::memory_order_relaxed) ? 1 : 0,
+    char line1[160];
+    char line2[160];
+    char line3[160];
+
+    // u = UpdatePlayerFromCamera hook 有没有挂上（Freecam 能不能开就看它）
+    // l = 缓存的 LocalPlayer 指针是不是空
+    // fc = 相机覆盖开关
+    std::snprintf(line1, sizeof(line1), "ES u:%d l:%d fc:%d",
+                  gAddrUpdatePlayer ? 1 : 0,
+                  gCachedPlayer.load(std::memory_order_relaxed) ? 1 : 0,
+                  gOverrideCam.load(std::memory_order_relaxed) ? 1 : 0);
+
+    // 游戏自己算出来的相机坐标（每帧开头读到的）
+    std::snprintf(line2, sizeof(line2), "cam %.2f %.2f %.2f",
                   gBaseCamX.load(std::memory_order_relaxed),
                   gBaseCamY.load(std::memory_order_relaxed),
                   gBaseCamZ.load(std::memory_order_relaxed));
 
-    pl::modmenu::DrawCommand cmd{};
-    cmd.type = pl::modmenu::DrawCommandType::Text;
-    cmd.x = 24.f;
-    cmd.y = 140.f;
-    cmd.color = 0xFFFFFF00u;
-    cmd.size = 14.f;
-    cmd.text = line;
+    // 我们想写进去的坐标
+    std::snprintf(line3, sizeof(line3), "tgt %.2f %.2f %.2f",
+                  gTargetCamX.load(std::memory_order_relaxed),
+                  gTargetCamY.load(std::memory_order_relaxed),
+                  gTargetCamZ.load(std::memory_order_relaxed));
 
-    std::span<const pl::modmenu::DrawCommand> one(&cmd, 1);
-    pl::modmenu::submitDrawCommands("freecam", one);
+    pl::modmenu::DrawCommand cmds[3]{};
+    const char *texts[3] = {line1, line2, line3};
+    for (int i = 0; i < 3; ++i) {
+        cmds[i].type = pl::modmenu::DrawCommandType::Text;
+        cmds[i].x = 24.f;
+        cmds[i].y = 140.f + 20.f * static_cast<float>(i);
+        cmds[i].color = (i == 0) ? 0xFFFFFF00u : 0xFF00FFFFu;
+        cmds[i].size = 14.f;
+        cmds[i].text = texts[i];
+    }
+
+    std::span<const pl::modmenu::DrawCommand> all(cmds, 3);
+    pl::modmenu::submitDrawCommands("freecam", all);
 }
 
 }  // namespace
