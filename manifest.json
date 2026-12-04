@@ -4,5 +4,5 @@
   "author": "you",
   "version": "0.1.0",
   "entry": "libelytra_swap.so",
-  "minecraft_versions": ["1.26.*"]
+  "minecraft_versions": []
 }

@@ -24,7 +24,7 @@ ZIP 根目录下必须是这个同名文件夹，把文件平铺在根目录会�
   "author": "you",
   "version": "0.1.0",
   "entry": "libelytra_swap.so",
-  "minecraft_versions": ["1.26.*"]
+  "minecraft_versions": []
 }
 ```
 没有 `id` / `api_version` / `entry.library` 这些我编的东西。
