@@ -188,6 +188,13 @@ std::atomic<float> gBaseCamZ{0.f};
 std::atomic<float> gYawDeg{0.f};
 std::atomic<float> gPitchDeg{0.f};
 
+// 玩家真实坐标（LocalPlayer + 0x228 -> StateVectorComponent -> Vec3）
+std::atomic<float> gPlayerX{0.f};
+std::atomic<float> gPlayerY{0.f};
+std::atomic<float> gPlayerZ{0.f};
+// 自动探测到的「相机坐标」在 LevelRenderer 里的偏移（-1 = 还没找到）
+std::atomic<int> gCamPosOffset{-1};
+
 // 只在「没覆盖相机」的帧里更新，作为 Freecam 的锚点
 std::atomic<float> gPlayerPosX{0.f};
 std::atomic<float> gPlayerPosY{0.f};
@@ -237,6 +244,31 @@ void *clientInstanceUpdateDetour(void *client, bool a2) {
     if (!client) return ret;
 
     void *player = gCachedPlayer.load(std::memory_order_relaxed);
+
+    // 读玩家真实坐标，并顺便在 LevelRenderer 里找「和它一致的三连 float」
+    if (player) {
+        if (void *svc = readField<void *>(player, 0x228)) {
+            const auto pp = readField<RawVec3>(svc, 0);
+            gPlayerX.store(pp.x, std::memory_order_relaxed);
+            gPlayerY.store(pp.y, std::memory_order_relaxed);
+            gPlayerZ.store(pp.z, std::memory_order_relaxed);
+
+            if (gCamPosOffset.load(std::memory_order_relaxed) < 0) {
+                if (void *lr = readField<void *>(client, kClientInstanceLevelRenderer)) {
+                    for (int off = 0; off < 0x2000; off += 4) {
+                        const auto v = readField<RawVec3>(lr, static_cast<std::size_t>(off));
+                        const bool sameXZ =
+                            std::fabs(v.x - pp.x) < 0.05f && std::fabs(v.z - pp.z) < 0.05f;
+                        const bool above = v.y > pp.y - 0.2f && v.y < pp.y + 2.5f;
+                        if (sameXZ && above) {
+                            gCamPosOffset.store(off, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if (void *lrp = getLevelRendererPlayer(client)) {
         auto *camPos =
@@ -477,6 +509,8 @@ void update_hud() {
     char line1[160];
     char line2[160];
     char line3[160];
+    char line4[160];
+    char line5[64];
 
     // u = UpdatePlayerFromCamera hook 有没有挂上（Freecam 能不能开就看它）
     // l = 缓存的 LocalPlayer 指针是不是空
@@ -499,9 +533,20 @@ void update_hud() {
                   gTargetCamY.load(std::memory_order_relaxed),
                   gTargetCamZ.load(std::memory_order_relaxed));
 
-    pl::modmenu::DrawCommand cmds[3]{};
-    const char *texts[3] = {line1, line2, line3};
-    for (int i = 0; i < 3; ++i) {
+    std::snprintf(line4, sizeof(line4), "p  %.2f %.2f %.2f",
+                  gPlayerX.load(std::memory_order_relaxed),
+                  gPlayerY.load(std::memory_order_relaxed),
+                  gPlayerZ.load(std::memory_order_relaxed));
+    const int co = gCamPosOffset.load(std::memory_order_relaxed);
+    if (co < 0) {
+        std::snprintf(line5, sizeof(line5), "camoff: not found");
+    } else {
+        std::snprintf(line5, sizeof(line5), "camoff: 0x%x", co);
+    }
+
+    pl::modmenu::DrawCommand cmds[5]{};
+    const char *texts[5] = {line1, line2, line3, line4, line5};
+    for (int i = 0; i < 5; ++i) {
         cmds[i].type = pl::modmenu::DrawCommandType::Text;
         cmds[i].x = 24.f;
         cmds[i].y = 140.f + 20.f * static_cast<float>(i);
@@ -510,7 +555,7 @@ void update_hud() {
         cmds[i].text = texts[i];
     }
 
-    std::span<const pl::modmenu::DrawCommand> all(cmds, 3);
+    std::span<const pl::modmenu::DrawCommand> all(cmds, 5);
     pl::modmenu::submitDrawCommands("freecam", all);
 }
 
