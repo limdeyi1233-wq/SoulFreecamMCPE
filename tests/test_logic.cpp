@@ -166,7 +166,8 @@ void test_commands() {
         check(elytraswap::cmd::on_chat(fake::handle(p), "/fc开启灵魂出窍", c),
               "/fc开启灵魂出窍 被拦截");
         check(elytraswap::freecam::active(), "灵魂出窍已开启");
-        check(p.cam_active, "相机被接管");
+        elytraswap::freecam::tick(fake::handle(p), 0.05f, c);
+        check(p.cam_active, "tick 后相机被接管");
 
         check(elytraswap::cmd::on_chat(fake::handle(p), "/fc关闭灵魂出窍", c),
               "/fc关闭灵魂出窍 被拦截");
