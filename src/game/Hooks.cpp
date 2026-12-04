@@ -230,6 +230,8 @@ void turnDeltaDetour(void *self, const void *delta) {
     }
 }
 
+void update_hud();  // 定义在文件末尾
+
 void *clientInstanceUpdateDetour(void *client, bool a2) {
     void *ret = gOrigClientUpdate ? gOrigClientUpdate(client, a2) : nullptr;
     if (!client) return ret;
@@ -271,6 +273,8 @@ void *clientInstanceUpdateDetour(void *client, bool a2) {
     const float dt = std::clamp(std::chrono::duration<float>(now - gLastFrame).count(),
                                 0.001f, 0.1f);
     gLastFrame = now;
+
+    update_hud();
 
     if (player) {
         on_frame(plat::Player{player}, dt);
@@ -477,8 +481,9 @@ void update_hud() {
     // u = UpdatePlayerFromCamera hook 有没有挂上（Freecam 能不能开就看它）
     // l = 缓存的 LocalPlayer 指针是不是空
     // fc = 相机覆盖开关
-    std::snprintf(line1, sizeof(line1), "ES u:%d l:%d fc:%d",
+    std::snprintf(line1, sizeof(line1), "ES u:%d t:%d l:%d fc:%d",
                   gAddrUpdatePlayer ? 1 : 0,
+                  gAddrTurnDelta ? 1 : 0,
                   gCachedPlayer.load(std::memory_order_relaxed) ? 1 : 0,
                   gOverrideCam.load(std::memory_order_relaxed) ? 1 : 0);
 
