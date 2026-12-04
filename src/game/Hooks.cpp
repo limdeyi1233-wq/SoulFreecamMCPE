@@ -169,6 +169,9 @@ std::uintptr_t gAddrUpdatePlayer = 0;
 std::uintptr_t gAddrPerspective = 0;
 std::uintptr_t gAddrClientUpdate = 0;
 
+std::uintptr_t gModuleBase = 0;
+std::uintptr_t gLocalPlayerVtable = 0;
+
 std::atomic<void *> gCachedPlayer{nullptr};
 std::atomic<bool> gOverrideCam{false};
 std::atomic<bool> gLockMove{false};
@@ -207,11 +210,31 @@ void quatToYawPitch(const float q[4], float &yawDeg, float &pitchDeg) {
     yawDeg = std::atan2(-fx, fz) * kRad2Deg;
 }
 
+// 在 ClientInstance 的字段里找「vtable == LocalPlayer vtable」的那个指针。
+// 这样就不用依赖 getLocalPlayer 签名（那条签名命中了 5 个克隆，不可靠）。
+void *findLocalPlayer(void *client) {
+    if (!client || gLocalPlayerVtable == 0) return nullptr;
+    for (std::size_t off = 0; off < 0x1000; off += 8) {
+        const auto candidate = readField<void *>(client, off);
+        if (!candidate) continue;
+        const auto raw = reinterpret_cast<std::uintptr_t>(candidate);
+        if (raw < 0x10000) continue;
+        if (*reinterpret_cast<std::uintptr_t *>(candidate) == gLocalPlayerVtable) {
+            return candidate;
+        }
+    }
+    return nullptr;
+}
+
 void *clientInstanceUpdateDetour(void *client, bool a2) {
     void *ret = gOrigClientUpdate ? gOrigClientUpdate(client, a2) : nullptr;
     if (!client) return ret;
 
-    void *player = gGetLocalPlayer ? gGetLocalPlayer(client) : nullptr;
+    void *player = gCachedPlayer.load(std::memory_order_relaxed);
+    if (!player || reinterpret_cast<std::uintptr_t>(player) < 0x10000 ||
+        *reinterpret_cast<std::uintptr_t *>(player) != gLocalPlayerVtable) {
+        player = findLocalPlayer(client);
+    }
     gCachedPlayer.store(player, std::memory_order_relaxed);
 
     if (void *lrp = getLevelRendererPlayer(client)) {
@@ -375,6 +398,10 @@ bool install_hooks() {
 
     gAddrClientUpdate = pl::memory::resolveSignature(kSigClientInstanceUpdate, kMinecraftLib);
     if (gAddrClientUpdate != 0) {
+        // 签名在文件里的 VA 是 0x9b7b418，运行时地址 - 它 = 模块基址
+        gModuleBase = gAddrClientUpdate - 0x9b7b418u;
+        // LocalPlayer 的 vtable（文件 VA 0x139f7a00）
+        gLocalPlayerVtable = gModuleBase + 0x139f7a00u;
         pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(gAddrClientUpdate),
                          reinterpret_cast<pl::memory::FuncPtr>(&clientInstanceUpdateDetour),
                          reinterpret_cast<pl::memory::FuncPtr *>(&gOrigClientUpdate));
