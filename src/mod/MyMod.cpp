@@ -8,6 +8,7 @@
 
 #include "features/ElytraSwap.h"
 #include "features/Freecam.h"
+#include "game/ChatListener.h"
 #include "game/Hooks.h"
 #include "commands.h"
 #include "platform.h"
@@ -67,6 +68,8 @@ bool MyMod::enable(pl::mod::ModContext &context) {
 
         // 没有 hook 就没有每帧回调，两个功能都不会动。
         // 这里如实报告，不假装装好了。
+        game::install_chat_listener();
+
         if (!game::install_hooks()) {
             getSelf().getLogger().warn(
                 "no game hook installed - features are loaded but inert "

@@ -31,6 +31,7 @@ if(ANDROID)
         src/features/Freecam.cpp
         src/commands.cpp
         src/game/Hooks.cpp
+        src/game/ChatListener.cpp
         src/platform_impl.cpp
     )
 
