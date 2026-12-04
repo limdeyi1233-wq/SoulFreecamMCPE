@@ -16,11 +16,15 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <span>
+#include <string>
 #include <string_view>
 
 #include <pl/Logger.hpp>
 #include <pl/Mod.hpp>
+#include <pl/ModMenu.hpp>
 #include <pl/memory/Hook.hpp>
 #include <pl/memory/Signature.hpp>
 
@@ -419,10 +423,41 @@ void remove_hooks() {
     }
 }
 
+namespace {
+
+// 屏幕诊断：每 20 帧刷一次，直接画在 HUD 上。
+// 看不到这行字 = 每帧 hook 没挂上（签名没命中）。
+void update_hud() {
+    static int tick = 0;
+    if (++tick % 20) return;
+
+    char line[160];
+    std::snprintf(line, sizeof(line), "ES c:%d p:%d fc:%d cam:%.1f %.1f %.1f",
+                  gAddrClientUpdate ? 1 : 0, gAddrPerspective ? 1 : 0,
+                  gOverrideCam.load(std::memory_order_relaxed) ? 1 : 0,
+                  gBaseCamX.load(std::memory_order_relaxed),
+                  gBaseCamY.load(std::memory_order_relaxed),
+                  gBaseCamZ.load(std::memory_order_relaxed));
+
+    pl::modmenu::DrawCommand cmd{};
+    cmd.type = pl::modmenu::DrawCommandType::Text;
+    cmd.x = 24.f;
+    cmd.y = 140.f;
+    cmd.color = 0xFFFFFF00u;
+    cmd.size = 14.f;
+    cmd.text = line;
+
+    std::span<const pl::modmenu::DrawCommand> one(&cmd, 1);
+    pl::modmenu::submitDrawCommands("freecam", one);
+}
+
+}  // namespace
+
 void on_frame(const plat::Player &pl, float dt) {
     const auto &cfg = MyMod::instance().config();
     elytra::tick(pl, dt, cfg);
     freecam::tick(pl, dt, cfg);
+    update_hud();
 }
 
 }  // namespace elytraswap::game
