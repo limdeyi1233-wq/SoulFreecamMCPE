@@ -40,6 +40,20 @@ if(ANDROID)
     # 如果哪天改名了，这句会报找不到目标，到时对一下。
     target_link_libraries(elytra_swap PRIVATE preloader)
 
+    # ⚠ 补链 SDK 的私有依赖。
+    # pl/Config.hpp 是 SDK 的【公开】头文件，但它 include 了 <boost/pfr.hpp>、
+    # nlohmann_json、magic_enum 这些东西；而 SDK 内部是以 PRIVATE 方式链接
+    # Boost::pfr / nlohmann_json / magic_enum / lunasvg 的，
+    # PRIVATE 不会把 include 路径传给调用方，所以编到 pl/Config.hpp 就
+    #   fatal error: 'boost/pfr.hpp' file not found
+    # 这些目标都是 SDK 里 FetchContent_MakeAvailable 建出来的，父作用域里能直接用。
+    target_link_libraries(elytra_swap PRIVATE
+        Boost::pfr
+        nlohmann_json::nlohmann_json
+        magic_enum::magic_enum
+        lunasvg::lunasvg
+    )
+
     target_compile_options(elytra_swap PRIVATE -Wall -Wextra -fvisibility=hidden)
 
     set_target_properties(elytra_swap PROPERTIES PREFIX "lib" OUTPUT_NAME "elytra_swap")
