@@ -55,6 +55,10 @@ constexpr std::string_view kSigGetPerspective =
     "? ? ? A9 FD 03 00 91 ? ? ? F9 ? ? ? F9 ? ? ? F9 00 01 3F D6 ? ? ? F9 "
     "? ? ? F9 ? ? ? A8 20 00 1F D6 ? ? ? A9 FD 03 00 91";
 
+constexpr std::string_view kSigLocalPlayerApplyTurnDelta =
+    "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 "
+    "56 D0 3B D5 F3 03 00 AA F4 03 01 AA ? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9";
+
 constexpr std::string_view kSigClientInstanceUpdate =
     "? ? ? FC ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
     "? ? ? 91 ? ? ? D1 59 D0 3B D5 ? ? ? 52 F5 03 02 2A";
@@ -210,20 +214,20 @@ void quatToYawPitch(const float q[4], float &yawDeg, float &pitchDeg) {
     yawDeg = std::atan2(-fx, fz) * kRad2Deg;
 }
 
-// 在 ClientInstance 的字段里找「vtable == LocalPlayer vtable」的那个指针。
-// 这样就不用依赖 getLocalPlayer 签名（那条签名命中了 5 个克隆，不可靠）。
-void *findLocalPlayer(void *client) {
-    if (!client || gLocalPlayerVtable == 0) return nullptr;
-    for (std::size_t off = 0; off < 0x1000; off += 8) {
-        const auto candidate = readField<void *>(client, off);
-        if (!candidate) continue;
-        const auto raw = reinterpret_cast<std::uintptr_t>(candidate);
-        if (raw < 0x10000) continue;
-        if (*reinterpret_cast<std::uintptr_t *>(candidate) == gLocalPlayerVtable) {
-            return candidate;
-        }
+// applyTurnDelta 的第一个参数就是 LocalPlayer*（玩家转身时被调用）。
+// 用它来认人，比扫内存安全得多：这个指针是游戏自己传进来的，一定有效。
+using TurnDeltaFn = void (*)(void *, const void *);
+TurnDeltaFn gOrigTurnDelta = nullptr;
+std::uintptr_t gAddrTurnDelta = 0;
+
+void turnDeltaDetour(void *self, const void *delta) {
+    if (self && gLocalPlayerVtable != 0 &&
+        *reinterpret_cast<std::uintptr_t *>(self) == gLocalPlayerVtable) {
+        gCachedPlayer.store(self, std::memory_order_relaxed);
     }
-    return nullptr;
+    if (gOrigTurnDelta) {
+        gOrigTurnDelta(self, delta);
+    }
 }
 
 void *clientInstanceUpdateDetour(void *client, bool a2) {
@@ -231,11 +235,6 @@ void *clientInstanceUpdateDetour(void *client, bool a2) {
     if (!client) return ret;
 
     void *player = gCachedPlayer.load(std::memory_order_relaxed);
-    if (!player || reinterpret_cast<std::uintptr_t>(player) < 0x10000 ||
-        *reinterpret_cast<std::uintptr_t *>(player) != gLocalPlayerVtable) {
-        player = findLocalPlayer(client);
-    }
-    gCachedPlayer.store(player, std::memory_order_relaxed);
 
     if (void *lrp = getLevelRendererPlayer(client)) {
         auto *camPos =
@@ -394,7 +393,7 @@ bool install_hooks() {
     gLastFrame = std::chrono::steady_clock::now();
 
     // 注意：kSigClientInstanceGetLocalPlayer 会命中 5 个克隆函数，不可用。
-    // 现在改为用 LocalPlayer 的 vtable 在 ClientInstance 里认人，见 findLocalPlayer。
+    // 现在靠 applyTurnDelta 的 this 指针认人（见 turnDeltaDetour）。
 
     gAddrClientUpdate = pl::memory::resolveSignature(kSigClientInstanceUpdate, kMinecraftLib);
     if (gAddrClientUpdate != 0) {
@@ -414,6 +413,13 @@ bool install_hooks() {
                          reinterpret_cast<pl::memory::FuncPtr *>(&gOrigUpdatePlayer));
     }
 
+    gAddrTurnDelta = pl::memory::resolveSignature(kSigLocalPlayerApplyTurnDelta, kMinecraftLib);
+    if (gAddrTurnDelta != 0) {
+        pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(gAddrTurnDelta),
+                         reinterpret_cast<pl::memory::FuncPtr>(&turnDeltaDetour),
+                         reinterpret_cast<pl::memory::FuncPtr *>(&gOrigTurnDelta));
+    }
+
     gAddrPerspective = pl::memory::resolveSignature(kSigGetPerspective, kMinecraftLib);
     if (gAddrPerspective != 0) {
         pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(gAddrPerspective),
@@ -421,11 +427,11 @@ bool install_hooks() {
                          reinterpret_cast<pl::memory::FuncPtr *>(&gOrigPerspective));
     }
 
-    logger.info("[Hooks] client={:#x} cam={:#x} persp={:#x} player={:#x}",
+    logger.info("[Hooks] client={:#x} cam={:#x} persp={:#x} turn={:#x}",
                 (unsigned long long)gAddrClientUpdate,
                 (unsigned long long)gAddrUpdatePlayer,
                 (unsigned long long)gAddrPerspective,
-                (unsigned long long)gGetLocalPlayer);
+                (unsigned long long)gAddrTurnDelta);
     return gAddrClientUpdate != 0 && gAddrUpdatePlayer != 0;
 }
 
@@ -447,6 +453,11 @@ void remove_hooks() {
         pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gAddrPerspective),
                            reinterpret_cast<pl::memory::FuncPtr>(&getPerspectiveDetour));
         gAddrPerspective = 0;
+    }
+    if (gAddrTurnDelta) {
+        pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gAddrTurnDelta),
+                           reinterpret_cast<pl::memory::FuncPtr>(&turnDeltaDetour));
+        gAddrTurnDelta = 0;
     }
 }
 
