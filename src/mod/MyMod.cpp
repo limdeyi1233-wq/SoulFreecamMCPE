@@ -9,6 +9,7 @@
 #include "features/ElytraSwap.h"
 #include "features/Freecam.h"
 #include "game/Hooks.h"
+#include "commands.h"
 #include "platform.h"
 
 namespace elytraswap {
@@ -18,6 +19,7 @@ namespace {
 constexpr const char *kModId = "elytra_swap";
 constexpr const char *kModuleElytra = "elytra_swap";
 constexpr const char *kModuleFreecam = "freecam";
+constexpr const char *kModuleCmd = "cmd_console";
 constexpr const char *kButtonElytra = "bt_elytra_swap";
 constexpr const char *kButtonFreecam = "bt_freecam";
 
@@ -125,6 +127,21 @@ bool MyMod::register_menu(pl::mod::ModContext &context) {
                     "48.0", "8.0", "128.0")
             .registerModule();
 
+    // 模块 3：指令输入（SDK 没有聊天 API，这里给一个等效入口）
+    const bool cmdModule =
+        pl::modmenu::ModuleBuilder(kModuleCmd, "指令输入")
+            .description("等效聊天栏：输入 /fc开启灵魂出窍 这类指令")
+            .modId(context.id())
+            .defaultEnabled(true)
+            .config("input", "指令", pl::modmenu::ConfigType::Text, "")
+            .onConfigChanged([](std::string_view, std::string_view key,
+                                std::string_view value) {
+                if (key != "input" || value.empty()) return;
+                cmd::on_chat(plat::local_player(), value,
+                             MyMod::instance().config());
+            })
+            .registerModule();
+
     // 悬浮按钮：一次点击触发，不占物品栏
     const bool elytraButton =
         pl::modmenu::ButtonBuilder(kButtonElytra, "ELYTRA")
@@ -154,10 +171,10 @@ bool MyMod::register_menu(pl::mod::ModContext &context) {
 
     mMenusRegistered = true;
     getSelf().getLogger().info("menu: elytraModule={} freecamModule={} "
-                               "elytraBtn={} freecamBtn={}",
-                               elytraModule, freecamModule, elytraButton,
-                               freecamButton);
-    return elytraModule || freecamModule;
+                               "cmdModule={} elytraBtn={} freecamBtn={}",
+                               elytraModule, freecamModule, cmdModule,
+                               elytraButton, freecamButton);
+    return elytraModule || freecamModule || cmdModule;
 }
 
 void MyMod::unregister_menu() {
@@ -166,6 +183,7 @@ void MyMod::unregister_menu() {
     pl::modmenu::unregisterButton(kButtonElytra);
     pl::modmenu::unregisterModule(kModuleFreecam);
     pl::modmenu::unregisterModule(kModuleElytra);
+    pl::modmenu::unregisterModule(kModuleCmd);
     mMenusRegistered = false;
 }
 
