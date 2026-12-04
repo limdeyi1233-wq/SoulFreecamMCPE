@@ -159,6 +159,46 @@ void test_commands() {
         check(elytraswap::cmd::on_chat(fake::handle(p), ".help", c), ".help 被拦截");
         check(p.messages.size() >= 2, ".help 列出多条");
     }
+
+    // ---- 显式开关：/fc开启灵魂出窍 / /fc关闭灵魂出窍 ----
+    {
+        auto &p = scene();
+        check(elytraswap::cmd::on_chat(fake::handle(p), "/fc开启灵魂出窍", c),
+              "/fc开启灵魂出窍 被拦截");
+        check(elytraswap::freecam::active(), "灵魂出窍已开启");
+        check(p.cam_active, "相机被接管");
+
+        check(elytraswap::cmd::on_chat(fake::handle(p), "/fc关闭灵魂出窍", c),
+              "/fc关闭灵魂出窍 被拦截");
+        check(!elytraswap::freecam::active(), "灵魂出窍已关闭");
+        check(!p.cam_active, "相机归还");
+    }
+
+    {
+        auto &p = scene();
+        check(elytraswap::cmd::on_chat(fake::handle(p), "  /fc 开启灵魂出窍  ", c),
+              "带空格 + 首尾空白也认");
+        check(elytraswap::freecam::active(), "带空格也能开");
+    }
+
+    {
+        auto &p = scene();
+        check(elytraswap::cmd::on_chat(fake::handle(p), "/fc开启", c), "短句 /fc开启 也认");
+        check(elytraswap::freecam::active(), "短句开启生效");
+    }
+
+    {
+        auto &p = scene();
+        check(!elytraswap::cmd::on_chat(fake::handle(p), "/fc 环游世界", c),
+              "fc 后面的未知参数放行");
+        check(!elytraswap::freecam::active(), "未知参数不会误开");
+    }
+
+    {
+        auto &p = scene();
+        check(!elytraswap::cmd::on_chat(fake::handle(p), "/fcxxxx", c),
+              "以 fc 开头但不是指令的放行");
+    }
 }
 
 void test_freecam() {
