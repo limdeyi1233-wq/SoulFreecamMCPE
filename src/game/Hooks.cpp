@@ -1,23 +1,23 @@
-// Hooks.cpp —— 签名扫描 + 挂载 + 运行时探针。
+// Hooks.cpp —— 游戏内存层（相机 / 输入 / 本地玩家）
 //
-// 目前工程里有两种东西：
-//   1) 已验证的签名（从参考包 bedrock_toolbox_native 0.2.0 里挖出来的）
-//   2) 一个「只读」探针：hook LocalPlayer::applyTurnDelta，把 this 指针和
-//      附近的原始内存打到日志里。目的是不靠全量分析也能反推 LocalPlayer
-//      的字段偏移（坐标 / 朝向）。
+// 这一版来自 Gemini 给的实现思路，我做了三件事：
+//   1. 还原被传输过滤掉的 [invalid URL]（.store( / logger.info( / 库名）
+//   2. 补 <algorithm> / <cstddef>（std::clamp、std::size_t）
+//   3. 增加 player_pos 缓存：覆盖相机时基准位置会被我们自己写脏，
+//      所以只在「没覆盖」的帧里记录玩家位置，Freecam 用它当锚点
 //
-// 注意：0.2.0 那个包的 Freecam 本身也是半成品 —— 它的 init 只打了一行
-//   "[Freecam] Awaiting 1.21.130.3 camera/input signatures; ModMenu & Soul button ready."
-// 也就是说它只有偏移累加，没有真正改相机。别指望从它那儿抄到完整实现。
-//
-// 格式：空格分隔的字节串，单个 '?' 表示任意字节。
-// （不是 "??" —— SDK 的 resolveSignature 以单个 '?' 为通配。）
+// ⚠ 下面这些偏移（0x1B8 / 0x430 / 0x614 / 0x28 / 0x8 …）是硬编码的，
+//   没有在真机上验证过。填错的表现是闪退或相机乱飞，不是编译错误。
 #include "game/Hooks.h"
 
-#include <cstdio>
-#include <string>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <string_view>
-#include <vector>
 
 #include <pl/Logger.hpp>
 #include <pl/Mod.hpp>
@@ -26,7 +26,9 @@
 
 #include "features/ElytraSwap.h"
 #include "features/Freecam.h"
+#include "game/Bridge.h"
 #include "mod/MyMod.h"
+#include "platform.h"
 
 namespace elytraswap::game {
 
@@ -34,207 +36,387 @@ namespace {
 
 constexpr std::string_view kMinecraftLib = "libminecraftpe.so";
 
-// ---- 已验证的签名 ----------------------------------------------------
-// 来源：bedrock_toolbox_native-0.2.0-arm64-v8a 里的
-//       bedrock_toolbox::offsets::kSig*（.data.rel.ro 里的 string_view，
-//       按重定位表取到 .rodata 中的原始字节串）。
-// 在本机 libminecraftpe.so（MD5 91f59829…）上唯一命中：
-//       applyTurnDelta -> 0x0af60400
-//       getFov         -> 0x0b7c9244
-constexpr std::string_view kSigLocalPlayerApplyTurnDelta =
-    "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 "
-    "56 D0 3B D5 F3 03 00 AA F4 03 01 AA ? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9";
+constexpr std::size_t kCameraOrientationOffset = 0x28;
+constexpr std::size_t kClientInstanceLevelRenderer = 0x1B8;
+constexpr std::size_t kLevelRendererPlayer = 0x430;
+constexpr std::size_t kLevelRendererPlayerCamPos = 0x614;
+constexpr std::size_t kActorEntityContext = 0x8;
+constexpr std::uint32_t kMoveInputComponentId = 0x018B1887;
 
-constexpr std::string_view kSigLevelRendererPlayerGetFov =
-    "? ? ? FC ? ? ? 6D ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? 91 "
-    "08 40 20 1E F4 03 01 2A";
+constexpr std::string_view kSigUpdatePlayerFromCamera =
+    "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? 91 "
+    "54 D0 3B D5 ? ? ? 52";
 
-// ---- 仍然缺的 -------------------------------------------------------
-// 真正的「每帧」入口：相机位置上屏前最后写一次的那个函数。
-constexpr std::string_view kSigUpdatePlayerFromCamera = "";
-[[maybe_unused]] constexpr std::string_view kSigGetPerspective = "";
-// ---------------------------------------------------------------------
+constexpr std::string_view kSigGetPerspective =
+    "? ? ? A9 FD 03 00 91 ? ? ? F9 ? ? ? F9 ? ? ? F9 00 01 3F D6 ? ? ? F9 "
+    "? ? ? F9 ? ? ? A8 20 00 1F D6 ? ? ? A9 FD 03 00 91";
 
-using FrameHookFn = void (*)(void *self, void *camera);
+constexpr std::string_view kSigClientInstanceUpdate =
+    "? ? ? FC ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 "
+    "? ? ? 91 ? ? ? D1 59 D0 3B D5 ? ? ? 52 F5 03 02 2A";
 
-FrameHookFn gOrigUpdatePlayerFromCamera = nullptr;
-bool gFrameHooked = false;
+constexpr std::string_view kSigClientInstanceGetLocalPlayer =
+    "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? 91 53 D0 3B D5 E8 03 00 AA ? ? ? 91 "
+    "? ? ? F9 ? ? ? 91 ? ? ? F8 ? ? ? ? ? ? ? 91 ? ? ? ? ? ? ? 36 ? ? ? 91 "
+    "? ? ? 52 ? ? ? ? ? ? ? ? E0 03 1F AA ? ? ? F9 ? ? ? F8 1F 01 09 EB "
+    "? ? ? 54 ? ? ? A9 ? ? ? F9 ? ? ? 91 C0 03 5F D6 ? ? ? ? C0 03 5F D6";
 
-// ===================== 调试探针：applyTurnDelta ======================
-// 只读探针：不改变游戏逻辑，只把内存打出来。
-// 不想用的时候把 kDumpTurnDelta 改成 false，就完全不 hook。
-constexpr bool kDumpTurnDelta = true;
-constexpr int kDumpCalls = 3;        // 只打前 3 次，避免刷爆日志
-constexpr int kSelfDumpBytes = 0x100;  // this 指针附近 dump 多少字节
+struct RawVec2 {
+    float x, y;
+};
+struct RawVec3 {
+    float x, y, z;
+};
 
-// MCPE 里是 LocalPlayer::applyTurnDelta(Vec2 const&)，即 (this, &delta)。
-// 先调原函数再打日志：进函数时 x0/x1 还没被我们碰过，转发最安全。
-using TurnDeltaFn = void (*)(void *self, const float *delta);
-TurnDeltaFn gOrigTurnDelta = nullptr;
-bool gTurnDeltaHooked = false;
-int gTurnDeltaCalls = 0;
+struct MoveInputStateRaw {
+    std::uint32_t flags;
+    RawVec2 analogMove;
+    std::uint8_t pad[4];
+};
 
-void dump_hex(const char *tag, const void *ptr, int n) {
-    auto &logger = MyMod::instance().getSelf().getLogger();
-    if (ptr == nullptr) {
-        logger.warn("[Probe] {}: nullptr", tag);
-        return;
-    }
-    const auto *p = static_cast<const unsigned char *>(ptr);
-    for (int off = 0; off < n; off += 16) {
-        std::string line;
-        line.reserve(16 * 3);
-        char cell[8];
-        for (int i = 0; i < 16 && off + i < n; ++i) {
-            std::snprintf(cell, sizeof(cell), "%02x ", p[off + i]);
-            line += cell;
+struct MoveInputComponentRaw {
+    MoveInputStateRaw inputState;
+    MoveInputStateRaw rawInputState;
+    std::uint8_t holdAutoJumpTicks;
+    std::uint8_t pad[3];
+    RawVec2 move;
+    RawVec2 lookDelta;
+    RawVec2 interactDir;
+    RawVec3 displacement;
+    RawVec3 displacementDelta;
+    RawVec3 cameraOrientation;
+    std::uint16_t flags;
+    std::uint8_t paddling[2];
+};
+
+template <typename T>
+inline T readField(const void *ptr, std::size_t offset) {
+    T val{};
+    std::memcpy(&val, static_cast<const char *>(ptr) + offset, sizeof(T));
+    return val;
+}
+
+MoveInputComponentRaw *getMoveInput(void *localPlayer) {
+    if (!localPlayer) return nullptr;
+    const void *ctx = static_cast<const char *>(localPlayer) + kActorEntityContext;
+    const void *registry = readField<const void *>(ctx, 0x8);
+    if (!registry) return nullptr;
+
+    const auto *buckets = readField<const std::size_t *>(registry, 0x38);
+    const auto *bucketsEnd = readField<const std::size_t *>(registry, 0x40);
+    const char *nodes = readField<const char *>(registry, 0x50);
+    const char *nodesEnd = readField<const char *>(registry, 0x58);
+    if (!buckets || bucketsEnd <= buckets || !nodes || nodesEnd <= nodes) return nullptr;
+
+    const std::size_t bucketCount = static_cast<std::size_t>(bucketsEnd - buckets);
+    if (bucketCount == 0 || (bucketCount & (bucketCount - 1)) != 0) return nullptr;
+
+    const std::size_t nodeCount = static_cast<std::size_t>(nodesEnd - nodes) / 0x20;
+    std::size_t index = buckets[(bucketCount - 1) & kMoveInputComponentId];
+    const void *storage = nullptr;
+    for (std::size_t rem = nodeCount; rem && index < nodeCount; --rem) {
+        const char *node = nodes + index * 0x20;
+        if (readField<std::uint32_t>(node, 0x8) == kMoveInputComponentId) {
+            storage = readField<const void *>(node, 0x10);
+            break;
         }
-        logger.info("[Probe] {} +{:03x}: {}", tag, off, line);
+        index = readField<std::size_t>(node, 0x0);
     }
+    if (!storage) return nullptr;
+
+    const std::uint32_t entity = readField<std::uint32_t>(ctx, 0x10);
+    const std::uint32_t idx = entity & 0x3FFFFu;
+    const std::uint32_t gen = entity & 0xFFFC0000u;
+
+    const auto *spBegin = readField<const std::uint32_t *const *>(storage, 0x8);
+    const auto *spEnd = readField<const std::uint32_t *const *>(storage, 0x10);
+    const std::size_t spPage = idx / 2048u;
+    if (!spBegin || spEnd <= spBegin || spPage >= static_cast<std::size_t>(spEnd - spBegin)) {
+        return nullptr;
+    }
+    const std::uint32_t *sparse = spBegin[spPage];
+    if (!sparse) return nullptr;
+
+    const std::uint32_t packed = sparse[idx % 2048u];
+    if ((packed ^ gen) >= 0x3FFFFu) return nullptr;
+    const std::uint32_t pIdx = packed & 0x3FFFFu;
+
+    auto *const *plBegin = readField<MoveInputComponentRaw *const *>(storage, 0x50);
+    auto *const *plEnd = readField<MoveInputComponentRaw *const *>(storage, 0x58);
+    const std::size_t plPage = pIdx / 128u;
+    if (!plBegin || plEnd <= plBegin || plPage >= static_cast<std::size_t>(plEnd - plBegin)) {
+        return nullptr;
+    }
+    MoveInputComponentRaw *payload = plBegin[plPage];
+    return payload ? payload + (pIdx % 128u) : nullptr;
 }
 
-void turnDeltaDetour(void *self, const float *delta) {
-    if (gOrigTurnDelta) {
-        gOrigTurnDelta(self, delta);
-    }
-    if (gTurnDeltaCalls >= kDumpCalls) {
-        return;
-    }
-    ++gTurnDeltaCalls;
+using UpdatePlayerFn = void (*)(void *, void *, void *);
+using GetPerspectiveFn = int (*)(void *);
+using ClientInstanceUpdFn = void *(*)(void *, bool);
+using GetLocalPlayerFn = void *(*)(void *);
 
-    auto &logger = MyMod::instance().getSelf().getLogger();
-    logger.info("[Probe] applyTurnDelta #{} self={:#x} delta={:#x}",
-                gTurnDeltaCalls, (unsigned long long)self,
-                (unsigned long long)delta);
-    if (delta != nullptr) {
-        logger.info("[Probe]   delta = ({}, {})", delta[0], delta[1]);
-        dump_hex("delta", delta, 0x10);
-    }
-    if (self != nullptr) {
-        const auto vtable = *reinterpret_cast<const unsigned long long *>(self);
-        logger.info("[Probe]   vtable = {:#x}", vtable);
-        dump_hex("self", self, kSelfDumpBytes);
-    }
-}
-// =====================================================================
+UpdatePlayerFn gOrigUpdatePlayer = nullptr;
+GetPerspectiveFn gOrigPerspective = nullptr;
+ClientInstanceUpdFn gOrigClientUpdate = nullptr;
+GetLocalPlayerFn gGetLocalPlayer = nullptr;
 
-// 只扫描、不挂载：把「这条签名在这台设备上到底命不命中」打出来。
-void probe(const char *name, std::string_view sig) {
-    auto &logger = MyMod::instance().getSelf().getLogger();
-    if (sig.empty()) {
-        logger.warn("[Sig] {}: 空（还没填）", name);
-        return;
-    }
-    const auto addr = pl::memory::resolveSignature(sig, kMinecraftLib);
-    if (addr == 0) {
-        logger.warn("[Sig] {}: 扫描失败（版本不匹配或签名写错）", name);
-        return;
-    }
-    logger.info("[Sig] {}: 命中 {:#x}", name, (unsigned long long)addr);
+std::uintptr_t gAddrUpdatePlayer = 0;
+std::uintptr_t gAddrPerspective = 0;
+std::uintptr_t gAddrClientUpdate = 0;
 
-    // 把命中处前 32 字节打出来：和设备上文件里的字节对不上，
-    // 就说明签名落到了别的地方（不是函数入口）。
-    const auto *p = reinterpret_cast<const unsigned char *>(addr);
-    std::string line;
-    char cell[8];
-    for (int i = 0; i < 32; ++i) {
-        std::snprintf(cell, sizeof(cell), "%02x ", p[i]);
-        line += cell;
-    }
-    logger.info("[Sig] {}: 前 32 字节 = {}", name, line);
+std::atomic<void *> gCachedPlayer{nullptr};
+std::atomic<bool> gOverrideCam{false};
+std::atomic<bool> gLockMove{false};
+std::atomic<float> gTargetCamX{0.f};
+std::atomic<float> gTargetCamY{0.f};
+std::atomic<float> gTargetCamZ{0.f};
+std::atomic<float> gBaseCamX{0.f};
+std::atomic<float> gBaseCamY{0.f};
+std::atomic<float> gBaseCamZ{0.f};
+std::atomic<float> gYawDeg{0.f};
+std::atomic<float> gPitchDeg{0.f};
+
+// 只在「没覆盖相机」的帧里更新，作为 Freecam 的锚点
+std::atomic<float> gPlayerPosX{0.f};
+std::atomic<float> gPlayerPosY{0.f};
+std::atomic<float> gPlayerPosZ{0.f};
+
+float gSavedQuat[4]{0.f, 0.f, 0.f, 1.f};
+void *gSavedCamera = nullptr;
+bool gWasActive = false;
+auto gLastFrame = std::chrono::steady_clock::now();
+
+inline void *getLevelRendererPlayer(void *client) {
+    if (!client) return nullptr;
+    void *lr = readField<void *>(client, kClientInstanceLevelRenderer);
+    return lr ? readField<void *>(lr, kLevelRendererPlayer) : nullptr;
 }
 
-bool hook_turn_delta_probe() {
-    if (!kDumpTurnDelta) return false;
-    const auto addr = pl::memory::resolveSignature(kSigLocalPlayerApplyTurnDelta,
-                                                   kMinecraftLib);
-    if (addr == 0) return false;
-
-    const int rc = pl::memory::hook(
-        reinterpret_cast<pl::memory::FuncPtr>(addr),
-        reinterpret_cast<pl::memory::FuncPtr>(&turnDeltaDetour),
-        reinterpret_cast<pl::memory::FuncPtr *>(&gOrigTurnDelta));
-    gTurnDeltaHooked = (rc == 0);
-    return gTurnDeltaHooked;
+void quatToYawPitch(const float q[4], float &yawDeg, float &pitchDeg) {
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float fx = -2.0f * (x * z + w * y);
+    const float fy = -2.0f * (y * z - w * x);
+    const float fz = -(1.0f - 2.0f * (x * x + y * y));
+    constexpr float kRad2Deg = 57.2957795f;
+    pitchDeg = std::asin(std::clamp(-fy, -1.0f, 1.0f)) * kRad2Deg;
+    yawDeg = std::atan2(-fx, fz) * kRad2Deg;
 }
 
-// 每帧 hook 的 detour（还没接上，签名缺）
-void updatePlayerFromCameraDetour(void *self, void *camera) {
-    if (gOrigUpdatePlayerFromCamera) {
-        gOrigUpdatePlayerFromCamera(self, camera);
+void *clientInstanceUpdateDetour(void *client, bool a2) {
+    void *ret = gOrigClientUpdate ? gOrigClientUpdate(client, a2) : nullptr;
+    if (!client) return ret;
+
+    void *player = gGetLocalPlayer ? gGetLocalPlayer(client) : nullptr;
+    gCachedPlayer.store(player, std::memory_order_relaxed);
+
+    if (void *lrp = getLevelRendererPlayer(client)) {
+        auto *camPos =
+            reinterpret_cast<RawVec3 *>(static_cast<char *>(lrp) + kLevelRendererPlayerCamPos);
+        gBaseCamX.store(camPos->x, std::memory_order_relaxed);
+        gBaseCamY.store(camPos->y, std::memory_order_relaxed);
+        gBaseCamZ.store(camPos->z, std::memory_order_relaxed);
+
+        if (!gOverrideCam.load(std::memory_order_relaxed)) {
+            gPlayerPosX.store(camPos->x, std::memory_order_relaxed);
+            gPlayerPosY.store(camPos->y, std::memory_order_relaxed);
+            gPlayerPosZ.store(camPos->z, std::memory_order_relaxed);
+        }
+
+        if (gOverrideCam.load(std::memory_order_relaxed)) {
+            camPos->x = gTargetCamX.load(std::memory_order_relaxed);
+            camPos->y = gTargetCamY.load(std::memory_order_relaxed);
+            camPos->z = gTargetCamZ.load(std::memory_order_relaxed);
+        }
     }
 
-    const plat::Player player = plat::local_player();
-    if (!plat::valid(player)) return;
+    if (gLockMove.load(std::memory_order_relaxed) && player) {
+        if (auto *input = getMoveInput(player)) {
+            input->move = {0.0f, 0.0f};
+            input->displacement = {0.0f, 0.0f, 0.0f};
+            input->displacementDelta = {0.0f, 0.0f, 0.0f};
+            input->inputState.analogMove = {0.0f, 0.0f};
+            input->inputState.flags = 0;
+            input->flags = static_cast<std::uint16_t>((input->flags & ~0x1Fu) | (1u << 6));
+        }
+    }
 
-    on_frame(player, 1.0f / 20.0f);
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = std::clamp(std::chrono::duration<float>(now - gLastFrame).count(),
+                                0.001f, 0.1f);
+    gLastFrame = now;
+
+    if (player) {
+        on_frame(plat::Player{player}, dt);
+    }
+    return ret;
 }
 
-bool hook_frame() {
-    if (kSigUpdatePlayerFromCamera.empty()) return false;
+void updatePlayerFromCameraDetour(void *camera, void *component, void *player) {
+    if (!gOrigUpdatePlayer) return;
 
-    const auto addr = pl::memory::resolveSignature(kSigUpdatePlayerFromCamera,
-                                                   kMinecraftLib);
-    if (addr == 0) return false;
+    const bool active = gOverrideCam.load(std::memory_order_relaxed);
+    if (camera) {
+        float q[4]{};
+        std::memcpy(q, static_cast<const char *>(camera) + kCameraOrientationOffset, sizeof(q));
+        float yDeg = 0.f, pDeg = 0.f;
+        quatToYawPitch(q, yDeg, pDeg);
+        gYawDeg.store(yDeg, std::memory_order_relaxed);
+        gPitchDeg.store(pDeg, std::memory_order_relaxed);
 
-    const int rc = pl::memory::hook(
-        reinterpret_cast<pl::memory::FuncPtr>(addr),
-        reinterpret_cast<pl::memory::FuncPtr>(&updatePlayerFromCameraDetour),
-        reinterpret_cast<pl::memory::FuncPtr *>(&gOrigUpdatePlayerFromCamera));
-    gFrameHooked = (rc == 0);
-    return gFrameHooked;
+        if (active) {
+            if (!gWasActive || gSavedCamera != camera) {
+                gSavedCamera = camera;
+                std::memcpy(gSavedQuat, q, sizeof(q));
+                gWasActive = true;
+            }
+            return;
+        }
+    }
+
+    if (gWasActive) {
+        if (camera && gSavedCamera == camera) {
+            std::memcpy(static_cast<char *>(camera) + kCameraOrientationOffset, gSavedQuat,
+                        sizeof(gSavedQuat));
+        }
+        gWasActive = false;
+        gSavedCamera = nullptr;
+    }
+
+    gOrigUpdatePlayer(camera, component, player);
+}
+
+int getPerspectiveDetour(void *self) {
+    if (gOverrideCam.load(std::memory_order_relaxed)) return 1;
+    return gOrigPerspective ? gOrigPerspective(self) : 0;
 }
 
 }  // namespace
 
+// ---- 供 platform_impl.cpp 调用 ----
+namespace bridge {
+
+void *cached_player() { return gCachedPlayer.load(std::memory_order_relaxed); }
+
+bool camera_ready() { return gAddrClientUpdate != 0 && gAddrUpdatePlayer != 0; }
+
+plat::Vec3 player_pos() {
+    return {
+        gPlayerPosX.load(std::memory_order_relaxed),
+        gPlayerPosY.load(std::memory_order_relaxed),
+        gPlayerPosZ.load(std::memory_order_relaxed),
+    };
+}
+
+plat::Vec3 base_cam_pos() {
+    return {
+        gBaseCamX.load(std::memory_order_relaxed),
+        gBaseCamY.load(std::memory_order_relaxed),
+        gBaseCamZ.load(std::memory_order_relaxed),
+    };
+}
+
+void set_camera_override(plat::Vec3 pos) {
+    gTargetCamX.store(pos.x, std::memory_order_relaxed);
+    gTargetCamY.store(pos.y, std::memory_order_relaxed);
+    gTargetCamZ.store(pos.z, std::memory_order_relaxed);
+    gOverrideCam.store(true, std::memory_order_relaxed);
+}
+
+void clear_camera_override() { gOverrideCam.store(false, std::memory_order_relaxed); }
+
+bool set_lock_move(bool locked) {
+    gLockMove.store(locked, std::memory_order_relaxed);
+    return true;
+}
+
+plat::Input read_player_input(void *player) {
+    plat::Input out{};
+    out.yaw = gYawDeg.load(std::memory_order_relaxed);
+    out.pitch = gPitchDeg.load(std::memory_order_relaxed);
+
+    auto *input = getMoveInput(player);
+    if (!input) return out;
+
+    const std::uint32_t rawFlags = input->rawInputState.flags;
+    float strafe = input->rawInputState.analogMove.x;
+    float forward = input->rawInputState.analogMove.y;
+    if (strafe == 0.0f && forward == 0.0f) {
+        strafe = input->move.x;
+        forward = input->move.y;
+    }
+    if (rawFlags & (1u << 13)) forward += 1.0f;
+    if (rawFlags & (1u << 14)) forward -= 1.0f;
+    if (rawFlags & (1u << 15)) strafe -= 1.0f;
+    if (rawFlags & (1u << 16)) strafe += 1.0f;
+
+    float vertical = 0.0f;
+    if (rawFlags & (1u << 7)) vertical += 1.0f;
+    if (rawFlags & (1u << 0)) vertical -= 1.0f;
+
+    out.forward = forward;
+    out.strafe = strafe;
+    out.vertical = vertical;
+    return out;
+}
+
+}  // namespace bridge
+
 bool install_hooks() {
     auto &logger = MyMod::instance().getSelf().getLogger();
+    gLastFrame = std::chrono::steady_clock::now();
 
-    probe("LocalPlayer::applyTurnDelta", kSigLocalPlayerApplyTurnDelta);
-    probe("LevelRendererPlayer::getFov", kSigLevelRendererPlayerGetFov);
+    gGetLocalPlayer = reinterpret_cast<GetLocalPlayerFn>(
+        pl::memory::resolveSignature(kSigClientInstanceGetLocalPlayer, kMinecraftLib));
 
-    if (hook_turn_delta_probe()) {
-        logger.info("[Probe] applyTurnDelta 已挂上，进世界后看前 3 次的 dump");
-    } else {
-        logger.warn("[Probe] applyTurnDelta 没挂上（签名没命中）");
+    gAddrClientUpdate = pl::memory::resolveSignature(kSigClientInstanceUpdate, kMinecraftLib);
+    if (gAddrClientUpdate != 0) {
+        pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(gAddrClientUpdate),
+                         reinterpret_cast<pl::memory::FuncPtr>(&clientInstanceUpdateDetour),
+                         reinterpret_cast<pl::memory::FuncPtr *>(&gOrigClientUpdate));
     }
 
-    gFrameHooked = hook_frame();
-
-    if (!gFrameHooked) {
-        logger.warn("[Hook] UpdatePlayerFromCamera signature not set - "
-                    "freecam and elytra land-restore will not run");
-    } else {
-        logger.info("[Hook] UpdatePlayerFromCamera hooked");
+    gAddrUpdatePlayer = pl::memory::resolveSignature(kSigUpdatePlayerFromCamera, kMinecraftLib);
+    if (gAddrUpdatePlayer != 0) {
+        pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(gAddrUpdatePlayer),
+                         reinterpret_cast<pl::memory::FuncPtr>(&updatePlayerFromCameraDetour),
+                         reinterpret_cast<pl::memory::FuncPtr *>(&gOrigUpdatePlayer));
     }
-    return gFrameHooked;
+
+    gAddrPerspective = pl::memory::resolveSignature(kSigGetPerspective, kMinecraftLib);
+    if (gAddrPerspective != 0) {
+        pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(gAddrPerspective),
+                         reinterpret_cast<pl::memory::FuncPtr>(&getPerspectiveDetour),
+                         reinterpret_cast<pl::memory::FuncPtr *>(&gOrigPerspective));
+    }
+
+    logger.info("[Hooks] client={:#x} cam={:#x} persp={:#x} player={:#x}",
+                (unsigned long long)gAddrClientUpdate,
+                (unsigned long long)gAddrUpdatePlayer,
+                (unsigned long long)gAddrPerspective,
+                (unsigned long long)gGetLocalPlayer);
+    return gAddrClientUpdate != 0 && gAddrUpdatePlayer != 0;
 }
 
 void remove_hooks() {
-    if (gTurnDeltaHooked) {
-        const auto addr = pl::memory::resolveSignature(kSigLocalPlayerApplyTurnDelta,
-                                                       kMinecraftLib);
-        if (addr != 0) {
-            pl::memory::unhook(
-                reinterpret_cast<pl::memory::FuncPtr>(addr),
-                reinterpret_cast<pl::memory::FuncPtr>(&turnDeltaDetour));
-        }
-        gTurnDeltaHooked = false;
-        gOrigTurnDelta = nullptr;
-    }
+    gOverrideCam.store(false, std::memory_order_relaxed);
+    gLockMove.store(false, std::memory_order_relaxed);
 
-    if (!gFrameHooked) return;
-    if (!kSigUpdatePlayerFromCamera.empty()) {
-        const auto addr = pl::memory::resolveSignature(kSigUpdatePlayerFromCamera,
-                                                       kMinecraftLib);
-        if (addr != 0) {
-            pl::memory::unhook(
-                reinterpret_cast<pl::memory::FuncPtr>(addr),
-                reinterpret_cast<pl::memory::FuncPtr>(&updatePlayerFromCameraDetour));
-        }
+    if (gAddrClientUpdate) {
+        pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gAddrClientUpdate),
+                           reinterpret_cast<pl::memory::FuncPtr>(&clientInstanceUpdateDetour));
+        gAddrClientUpdate = 0;
     }
-    gFrameHooked = false;
-    gOrigUpdatePlayerFromCamera = nullptr;
+    if (gAddrUpdatePlayer) {
+        pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gAddrUpdatePlayer),
+                           reinterpret_cast<pl::memory::FuncPtr>(&updatePlayerFromCameraDetour));
+        gAddrUpdatePlayer = 0;
+    }
+    if (gAddrPerspective) {
+        pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gAddrPerspective),
+                           reinterpret_cast<pl::memory::FuncPtr>(&getPerspectiveDetour));
+        gAddrPerspective = 0;
+    }
 }
 
 void on_frame(const plat::Player &pl, float dt) {
