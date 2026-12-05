@@ -6,7 +6,7 @@
 ## 怎么用
 
 1. Actions 里下载 `SoulFreecam-levipack`，导入 LeviLauncher
-2. 进世界，屏幕上会出现 5 个按钮：**魂**（开关）、**前 / 后 / 上 / 下**（按住飞）
+2. 进世界，在聊天框输入 **`/fc`** 开关灵魂出窍；屏幕上的 **前 / 后 / 上 / 下** 按住飞
 3. 滑屏照常转视角；出窍时**别碰摇杆**，否则身体会走
 4. 菜单里可以调飞行速度、最远距离（默认 64 格，超出会被拴回）、是否显示诊断文字
 
@@ -16,27 +16,29 @@
 出窍时这个函数被拦下：
 
 - 不调用原函数 → 身体不跟着视角转
-- 把灵魂坐标写进 `Camera+0x18` → 画面离开身体
+- 把灵魂坐标写进 `CameraComponent+0x38` → 画面离开身体
 - 飞行方向 = 相机朝向四元数 `Camera+0x28` 旋转 (0,0,-1)
 
 | 东西 | 状态 |
 |---|---|
 | `UpdatePlayerFromCamera`（VA `0x8a42900`） | ✅ 用逆向接口定位：RTTI 系统适配器 vtable 槽 6 → tick 里的调用；再和全库签名互相核对 |
 | `Camera+0x28` 朝向四元数 | ✅ 已从反汇编确认 |
-| `Camera+0x18` 位置 | ⚠ 推测，运行时会先校验 30 帧 |
+| `CameraComponent+0x38` 位置 | ✅ 游戏自己的 CameraFlyMoveSystem 就是这样写的（`0x11e73fec`） |
+| `/fc` 指令 | ✅ hook `LoopbackPacketSender` vtable 槽 3（send），拦下 id 0x4d 的 CommandRequestPacket |
 
 详细分析见 `docs/静态分析补充.md`。
 
 ## 屏幕左上角的诊断文字
 
 ```
-SOUL off  via:rtti+sig  check:30/30  calls:1234
+SOUL off  via:rtti+sig  fc:1  check:30/30  calls:1234
 cam 0.0 0.0 0.0  dist 0.0
 ```
 
 - `via` = 函数是怎么找到的：`rtti+sig` 最好；`conflict` 说明两条路结果不一致，功能已自动关闭
 - `calls` 一直涨 = hook 接上了
-- `check` 到 30/30 才能出窍；一直卡在 0 或 1 说明 `+0x18` 不是位置，截图发出来
+- `fc:1` = /fc 指令接上了
+- `check` 到 30/30 才能出窍（第二行显示的是当前相机坐标，应该和游戏「显示坐标」差不多）
 - 出窍后画面不动 = 游戏在这个函数之后又重算了相机位置，需要换 hook 点
 
 ## 已知限制

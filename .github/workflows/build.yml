@@ -84,9 +84,9 @@ jobs:
           mkdir -p "pack/$MOD_ID"
           cp manifest.json "pack/$MOD_ID/"
           cp build/libsoul_freecam.so "pack/$MOD_ID/"
-          cd pack && zip -r "../SoulFreecam-0.2.0-arm64-v8a.levipack" "$MOD_ID"
+          cd pack && zip -r "../SoulFreecam-0.3.0-arm64-v8a.levipack" "$MOD_ID"
 
       - uses: actions/upload-artifact@v4
         with:
           name: SoulFreecam-levipack
-          path: SoulFreecam-0.2.0-arm64-v8a.levipack
+          path: SoulFreecam-0.3.0-arm64-v8a.levipack

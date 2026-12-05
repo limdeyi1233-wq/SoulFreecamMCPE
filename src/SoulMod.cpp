@@ -9,9 +9,13 @@
 //       _tickUpdatePlayerFromCamera> 的 vtable 槽 6（tick，VA 0x8a7adb0），
 //       tick 内部 3 次 BL 到 UpdatePlayerFromCamera；在这些 BL 目标里就地比对签名选出它。
 //     兜底：全库扫字节签名（唯一命中），两条路结果会互相核对。
-//   * Camera+0x28：朝向四元数 (x,y,z,w)
-// 唯一的推测：
-//   * Camera+0x18：位置。运行时先用 PosValidator 校验 30 帧，过了才允许写。
+//   * x0 实际是 MinecraftCamera::CameraComponent（entt 里每个 0x118 字节）
+//   * +0x28：朝向四元数 (x,y,z,w)
+//   * +0x38：位置 vec3 —— 游戏自己的 CameraFlyMoveSystem（0x11e73fec 起）就是
+//     pos(+0x38) += rotate(quat(+0x28), 方向) * 速度 * dt，和我们要做的一模一样
+//     （v0.2.0 猜的 +0x18 是错的，真机上校验一直 0/30）
+//   * /fc 指令：hook LoopbackPacketSender vtable 槽 3（send(Packet&)），
+//     拦下 getId()==0x4d（CommandRequestPacket）且内容是 /fc 的包，不发给服务器
 //
 // 灵魂出窍时：
 //   * 跳过原函数 → 身体不再跟着视角转，留在原地
@@ -56,11 +60,10 @@ constexpr std::string_view kAdapterRtti =
 constexpr std::size_t kAdapterTickSlot = 6;
 constexpr std::size_t kTickScanBytes = 0x880;  // tick 函数长度（0x8a7adb0..0x8a7b630）
 
-constexpr std::size_t kCameraPos = 0x18;  // 推测，运行时校验
+constexpr std::size_t kCameraPos = 0x38;  // CameraFlyMoveSystem 确认
 constexpr std::size_t kCameraRot = 0x28;  // 已确认
 
 constexpr const char *kModuleId = "soul_freecam";
-constexpr const char *kBtnToggle = "soul_freecam.toggle";
 constexpr const char *kBtnForward = "soul_freecam.forward";
 constexpr const char *kBtnBack = "soul_freecam.back";
 constexpr const char *kBtnUp = "soul_freecam.up";
@@ -109,6 +112,14 @@ UpdatePlayerFromCameraFn gOrig = nullptr;
 std::uintptr_t gTarget = 0;
 const char *gTargetSource = "none";
 
+// ---- /fc 指令：LoopbackPacketSender::send(Packet&) ----
+constexpr std::string_view kSenderRtti = "20LoopbackPacketSender";
+constexpr std::size_t kSenderSendSlot = 3;
+constexpr int kCommandRequestPacketId = 0x4d;
+using SendFn = void (*)(void *self, void *packet);
+SendFn gOrigSend = nullptr;
+std::uintptr_t gSendTarget = 0;
+
 // ---- 按钮线程写、游戏线程读 ----
 std::atomic<bool> gWant{false};
 std::atomic<bool> gFwd{false}, gBack{false}, gUp{false}, gDown{false};
@@ -121,6 +132,7 @@ soul::Soul gSoul;
 soul::PosValidator gValidator;
 std::chrono::steady_clock::time_point gLast{};
 unsigned gCalls = 0;
+soul::Vec3 gLastCam{};
 std::string gNotice;
 std::chrono::steady_clock::time_point gNoticeUntil{};
 
@@ -135,10 +147,10 @@ void drawHud() {
         return;
     }
     char l1[128], l2[128], l3[128];
-    std::snprintf(l1, sizeof l1, "SOUL %s  via:%s  check:%d/%d  calls:%u",
-                  gSoul.active() ? "ON" : "off", gTargetSource, gValidator.progress(),
-                  soul::PosValidator::kNeeded, gCalls);
-    const soul::Vec3 p = gSoul.active() ? gSoul.position() : soul::Vec3{};
+    std::snprintf(l1, sizeof l1, "SOUL %s  via:%s  fc:%d  check:%d/%d  calls:%u",
+                  gSoul.active() ? "ON" : "off", gTargetSource, gSendTarget ? 1 : 0,
+                  gValidator.progress(), soul::PosValidator::kNeeded, gCalls);
+    const soul::Vec3 p = gSoul.active() ? gSoul.position() : gLastCam;
     std::snprintf(l2, sizeof l2, "cam %.1f %.1f %.1f  dist %.1f", p.x, p.y, p.z,
                   gSoul.active() ? gSoul.distance() : 0.f);
     const bool showNotice = std::chrono::steady_clock::now() < gNoticeUntil;
@@ -183,6 +195,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
     const bool want = gWant.load(std::memory_order_relaxed);
 
     if (!gSoul.active()) {
+        gLastCam = *pos;
         gValidator.feed(camera, *pos);
         if (want) {
             if (gValidator.ok()) {
@@ -191,6 +204,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
             } else {
                 gWant.store(false, std::memory_order_relaxed);
                 notice("soul: camera not verified yet, wait a moment");
+                gNotice += gTargetSource == std::string_view("none") ? " (no hook)" : "";
             }
         }
     } else if (!want) {
@@ -214,16 +228,58 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
     if (gOrig) gOrig(camera, a1, player);
 }
 
+// 从 CommandRequestPacket 里找出命令字符串（libc++ std::string，短串/长串两种布局都认）
+// 只在包里 0x28..0x80 之间找，找到第一个像字符串的就返回
+bool readStdString(const char *base, std::string &out) {
+    const auto b0 = static_cast<std::uint8_t>(base[0]);
+    if ((b0 & 1) == 0) {  // 短串：首字节 = 长度<<1，内容紧跟其后
+        const std::size_t n = b0 >> 1;
+        if (n == 0 || n > 22) return false;
+        out.assign(base + 1, n);
+        return out.find('\0') == std::string::npos;
+    }
+    const auto cap = *reinterpret_cast<const std::uint64_t *>(base) & ~1ull;
+    const auto size = *reinterpret_cast<const std::uint64_t *>(base + 8);
+    const auto *ptr = *reinterpret_cast<const char *const *>(base + 16);
+    if (!ptr || size == 0 || size > 256 || cap < size || cap > 4096 ||
+        (reinterpret_cast<std::uintptr_t>(ptr) & 7) != 0) {
+        return false;
+    }
+    out.assign(ptr, size);
+    return out.find('\0') == std::string::npos;
+}
+
+bool isFcCommand(void *packet) {
+    const char *p = static_cast<const char *>(packet);
+    std::string text;
+    for (std::size_t off = 0x28; off <= 0x80; off += 8) {
+        if (!readStdString(p + off, text)) continue;
+        // 去掉首尾空白和开头的 /
+        std::size_t a = 0, b = text.size();
+        while (a < b && (text[a] == ' ' || text[a] == '/')) ++a;
+        while (b > a && text[b - 1] == ' ') --b;
+        const std::string_view cmd(text.data() + a, b - a);
+        if (cmd == "fc" || cmd == "FC" || cmd == "Fc") return true;
+    }
+    return false;
+}
+
+void sendDetour(void *self, void *packet) {
+    if (packet) {
+        using GetIdFn = int (*)(void *);
+        auto **vt = *reinterpret_cast<void ***>(packet);
+        const int id = reinterpret_cast<GetIdFn>(vt[2])(packet);  // Packet::getId 在槽 2
+        if (id == kCommandRequestPacketId && isFcCommand(packet)) {
+            gWant.store(!gWant.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            return;  // 吞掉，不发给服务器（否则会提示「未知命令」）
+        }
+    }
+    if (gOrigSend) gOrigSend(self, packet);
+}
+
 void onButton(std::string_view id, pl::modmenu::ButtonEvent ev, float value) {
     using pl::modmenu::ButtonEvent;
-    if (id == kBtnToggle) {
-        if (ev == ButtonEvent::StateChanged) {
-            gWant.store(value > 0.5f, std::memory_order_relaxed);
-        } else if (ev == ButtonEvent::Click) {
-            gWant.store(!gWant.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        }
-        return;
-    }
+    (void)value;
     std::atomic<bool> *flag = id == kBtnForward ? &gFwd
                               : id == kBtnBack  ? &gBack
                               : id == kBtnUp    ? &gUp
@@ -269,6 +325,18 @@ public:
 
     bool load() {
         auto &log = self().getLogger();
+        // /fc 指令
+        gSendTarget = pl::memory::resolveVtableFunction(kSenderRtti, kSenderSendSlot, kLib);
+        if (gSendTarget) {
+            const int rc2 = pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(gSendTarget),
+                                             reinterpret_cast<pl::memory::FuncPtr>(&sendDetour),
+                                             reinterpret_cast<pl::memory::FuncPtr *>(&gOrigSend));
+            log.info("LoopbackPacketSender::send @ {:#x}, hook rc={}",
+                     static_cast<unsigned long long>(gSendTarget), rc2);
+            if (rc2 != 0) gSendTarget = 0;
+        } else {
+            log.error("LoopbackPacketSender vtable not found, /fc unavailable");
+        }
         // 1) 逆向接口：RTTI → 系统适配器 vtable 槽 6（tick）→ tick 里调用的、
         //    且字节符合签名的那个函数（就地比对，不扫整个库）
         std::uintptr_t viaRtti = 0;
@@ -297,6 +365,7 @@ public:
                                         reinterpret_cast<pl::memory::FuncPtr *>(&gOrig));
         log.info("UpdatePlayerFromCamera @ {:#x}, hook rc={}", static_cast<unsigned long long>(gTarget), rc);
         if (rc != 0) gTarget = 0;
+
         return true;
     }
 
@@ -312,13 +381,6 @@ public:
                 .config("showHud", "显示诊断文字", pl::modmenu::ConfigType::Toggle, "true")
                 .onConfigChanged(onConfig)
                 .registerModule() &&
-            pl::modmenu::ButtonBuilder(kBtnToggle, "灵魂出窍开关")
-                .moduleId(kModuleId)
-                .label("魂")
-                .behavior(pl::modmenu::ButtonBehavior::Toggle)
-                .stylePreset(pl::modmenu::ButtonStylePreset::Accent)
-                .onEvent(onButton)
-                .registerButton() &&
             registerHoldButton(kBtnForward, "灵魂前进", "前") &&
             registerHoldButton(kBtnBack, "灵魂后退", "后") &&
             registerHoldButton(kBtnUp, "灵魂上升", "上") &&
@@ -329,7 +391,7 @@ public:
 
     bool disable() {
         gWant.store(false, std::memory_order_relaxed);
-        for (const char *id : {kBtnToggle, kBtnForward, kBtnBack, kBtnUp, kBtnDown}) {
+        for (const char *id : {kBtnForward, kBtnBack, kBtnUp, kBtnDown}) {
             pl::modmenu::unregisterButton(id);
         }
         pl::modmenu::unregisterModule(kModuleId);
@@ -338,6 +400,11 @@ public:
 
     bool unload() {
         gWant.store(false, std::memory_order_relaxed);
+        if (gSendTarget) {
+            pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gSendTarget),
+                               reinterpret_cast<pl::memory::FuncPtr>(&sendDetour));
+            gSendTarget = 0;
+        }
         if (gTarget) {
             pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gTarget),
                                reinterpret_cast<pl::memory::FuncPtr>(&updatePlayerFromCameraDetour));
