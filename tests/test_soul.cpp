@@ -232,15 +232,6 @@ int main() {
         CHECK(P("/fc speed abc").kind == FcCommand::BadSpeed);
         CHECK(P("/fc fly").kind == FcCommand::BadSpeed);
     }
-    // 保持计时
-    {
-        HoldTimer h;
-        CHECK(!h.update(false, 0.1f, 3.f));
-        CHECK(h.update(true, 0.1f, 3.f));
-        CHECK(h.update(false, 1.f, 3.f));
-        CHECK(h.update(false, 1.5f, 3.f));
-        CHECK(!h.update(false, 1.f, 3.f));
-    }
 
     if (gFail) {
         std::printf("%d 项失败\n", gFail);

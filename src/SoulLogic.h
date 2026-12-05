@@ -121,23 +121,6 @@ inline FcCommand parseFcCommand(const char *s, std::size_t n) {
     return {FcCommand::Speed, clampSpeed(v)};
 }
 
-// 「离开方块后再保持一会儿」的计时：in = 本帧条件是否成立，返回是否仍算成立
-class HoldTimer {
-public:
-    bool update(bool in, float dt, float hold) {
-        if (in) {
-            mLeft = hold;
-            return true;
-        }
-        if (mLeft > 0.f) mLeft -= dt;
-        return mLeft > 0.f;
-    }
-    void reset() { mLeft = 0.f; }
-
-private:
-    float mLeft{};
-};
-
 inline bool plausibleWorldPos(Vec3 v) {
     auto ok = [](float f) { return std::isfinite(f) && std::fabs(f) < 3.0e7f; };
     return ok(v.x) && ok(v.y) && ok(v.z) && v.y > -2048.f && v.y < 4096.f &&

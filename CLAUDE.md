@@ -20,8 +20,8 @@ Minecraft 基岩版 Android 原生模组，通过 **LeviLauncher + preloader-and
 - **v0.6.2 真机通过**：出窍前、飞行中、回来后游戏「位置」都是 -39,91,180，身体不动；飞回身体正常。
 - **v0.7.0 真机通过**：出窍 look:1、回来 look:2，视角和出窍前完全一致；身体位置不变（第 12 节）。
 - v0.8.0 真机：版本保护 ok、隐藏手 ok；禁止交互 guard:0/22（SDK writeBytes 要 RWX，被安卓拒绝）；地下看洞穴没触发。
-- v0.8.1（待真机测试）：vtable 改为 mprotect R+W 自己写；出窍期间一律关掉遮挡剔除（第 13.9 节）。
-- v0.8.0 内容：版本保护（build-id）、出窍时禁止交互、地下看洞穴、飞行时隐藏手/界面、第一人称看见身体、被打/死亡/换维度自动回魂、疾跑 ×2、`/fc speed N`（第 13 节）。思路参考 Lamium（Windows，GPL-3），只借鉴用了哪些游戏接口，代码和地址都是自己的。
+- v0.8.1（待真机测试）：vtable 改为 mprotect R+W 自己写；**按用户要求删掉了「地下看洞穴」**（第 13.9 节）。
+- v0.8.0 内容：版本保护（build-id）、出窍时禁止交互、地下看洞穴（v0.8.1 已删）、飞行时隐藏手/界面、第一人称看见身体、被打/死亡/换维度自动回魂、疾跑 ×2、`/fc speed N`（第 13 节）。思路参考 Lamium（Windows，GPL-3），只借鉴用了哪些游戏接口，代码和地址都是自己的。
 - 代码在分支 `rewrite/soul-freecam`（PR #2，未合并）。旧 PR #1（`fix/freecam-camera-hook`）作废，可关闭。
 - `main` 上是旧版（鞘翅/早期灵魂出窍），只作历史参考。
 
@@ -52,7 +52,6 @@ Minecraft 基岩版 Android 原生模组，通过 **LeviLauncher + preloader-and
 | `/fc` | `LoopbackPacketSender` vtable `0x13b3b790` 槽 3 `send` `0xcc89f38`，拦 id `0x4d` CommandRequestPacket |
 | 版本保护 | build-id NOTE `0x14320098`；基址由 3 个 RTTI 接口反推且必须一致 |
 | 禁止交互 | GameMode vtable `0x13d23360` / SurvivalMode `0x13d23490` 槽 2,3,4,6,7,8,12–16（改 vtable 槽）；`GameMode+8` = 玩家 |
-| 剔除器 | LevelRendererPlayer vtable `0x13a56340` 槽 27 `0xb7b8ae4`；3 Manhattan → 5 NoneAsync；`+0x94a` 相机在方块里 |
 | 隐藏手/界面 | OptionRegistry 槽 97 `0xb0922bc`（0x1a6）/ 槽 96 `0xb092264`（0x1a5） |
 | 看见身体 | CameraPlayerVisibilitySystem tick `0x11e5be28`；标记哈希 `0x838d12e1`，放入 `0x88dae90` |
 | 被打/死亡 | LocalPlayer vtable `0x139f7a10` 槽 69 `0xaf68020`，事件 2/0x51/3；维度哈希 `0xaf993816` |

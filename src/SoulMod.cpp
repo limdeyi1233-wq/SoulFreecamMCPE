@@ -541,7 +541,6 @@ std::atomic<void *> gLocalPlayer{nullptr};   // UpdatePlayerFromCamera 的 x2（
 std::atomic<bool> gSeeBody{true};
 std::atomic<bool> gHideHand{true};
 std::atomic<bool> gHideHud{false};
-std::atomic<bool> gXray{true};
 std::atomic<bool> gLeaveOnHit{true};
 
 // ---- 出窍时禁止交互：GameMode / SurvivalMode vtable ----
@@ -652,42 +651,6 @@ void removeGuard() {
         gGuardPatched[i] = false;
     }
     gGuardCount = 0;
-}
-
-// ---- 地下看洞穴：LevelRendererPlayer::updateLevelCullerType（vtable 0x13a56340 槽 27 = 0xb7b8ae4）----
-// 0xb7b8ae4 → 0xb7b8bb8：type 和 +0x990（上次的类型）相同就不动，否则 0xb7b8d54 按 type 新建剔除器：
-//   0 LevelCullerNone、1 DistanceFieldPerspective、2 DistanceFieldOrthographic、
-//   3 LevelCullerManhattan（连通性剔除）、4 Shadow、5 LevelCullerNoneAsync（不做遮挡剔除）
-//   （各分支 shared_ptr 控制块的 RTTI 名）。
-// 平时请求 3：相机在实心方块里时，连通性剔除把周围都剔掉，看不到洞穴。
-// 换成 5 = 不做遮挡剔除，和旁观者一样能看到。
-// （+0x94a = 相机在实心方块里，0xb7b2c24..0xb7b2cac 算的；v0.8.0 曾只在它为 1 时换，见下。）
-constexpr std::uintptr_t kUpdateCullerVa = 0xb7b8ae4;
-constexpr std::uint32_t kCullerManhattan = 3;
-constexpr std::uint32_t kCullerNoneAsync = 5;
-using UpdateCullerFn = void (*)(void *, std::uint32_t);
-UpdateCullerFn gOrigUpdateCuller = nullptr;
-std::uintptr_t gUpdateCullerTarget = 0;
-std::atomic<int> gXrayState{0};  // HUD：0 没换，1 换成了 5
-
-// v0.8.0 只在 +0x94a（相机在实心方块里）时换：真机钻到 y=5 时 xray:1/0 没换，洞穴被剔掉、
-// 露出天空色。灵魂在洞里（空气中）时 +0x94a 是 0，但连通性剔除仍然把洞穴剔掉了。
-// 改成：出窍期间一律换成 5（不做遮挡剔除，视锥剔除照常），回到身体后恢复 3。
-std::atomic<unsigned> gXrayCalls{0};
-std::atomic<int> gXrayLastType{-1};
-
-void updateCullerDetour(void *lrp, std::uint32_t type) {
-    std::uint32_t t = type & 0xff;
-    gXrayCalls.fetch_add(1, std::memory_order_relaxed);
-    gXrayLastType.store(static_cast<int>(t), std::memory_order_relaxed);
-    bool swapped = false;
-    if (lrp && gOut.load(std::memory_order_relaxed) && gXray.load(std::memory_order_relaxed) &&
-        t == kCullerManhattan) {
-        t = kCullerNoneAsync;
-        swapped = true;
-    }
-    gXrayState.store(swapped ? 1 : 0, std::memory_order_relaxed);
-    if (gOrigUpdateCuller) gOrigUpdateCuller(lrp, t);
 }
 
 // ---- 飞行时隐藏手 / 整个界面：OptionRegistry（vtable 0x13a064b8）----
@@ -870,11 +833,9 @@ void drawHud() {
                   gInputTicks.load(std::memory_order_relaxed), gSoul.active() ? gSoul.distance() : 0.f,
                   gLookState, gSpeed.load(std::memory_order_relaxed), gLastInput.sprint ? " SPRINT" : "");
     // 第五行：v0.8.0 新功能的诊断（装上了几个 / 现在的状态）
-    std::snprintf(l4, sizeof l4, "ver:%s  guard:%d/%d m%d e%d blk:%u  xray:%d/%d t%d n%u  hide:%d%d  body:%d/%d  ev:%d dim:%d",
+    std::snprintf(l4, sizeof l4, "ver:%s  guard:%d/%d m%d e%d blk:%u  hide:%d%d  body:%d/%d  ev:%d dim:%d",
                   gVersionWhy, gGuardCount, static_cast<int>(kGuardCount), gGuardMismatch, gGuardErrno,
-                  gGuardBlocked.load(std::memory_order_relaxed), gUpdateCullerTarget ? 1 : 0,
-                  gXrayState.load(std::memory_order_relaxed), gXrayLastType.load(std::memory_order_relaxed),
-                  gXrayCalls.load(std::memory_order_relaxed), gHideHandTarget ? 1 : 0, gHideHudTarget ? 1 : 0,
+                  gGuardBlocked.load(std::memory_order_relaxed), gHideHandTarget ? 1 : 0, gHideHudTarget ? 1 : 0,
                   gVisibilityTarget ? 1 : 0, gBodyTagged.load(std::memory_order_relaxed),
                   gEntityEventTarget ? 1 : 0, gStartDim);
     std::snprintf(l1, sizeof l1,
@@ -1123,8 +1084,6 @@ void onConfig(std::string_view, std::string_view key, std::string_view value) {
         gHideHand.store(v == "true" || v == "1", std::memory_order_relaxed);
     } else if (key == "hideHud") {
         gHideHud.store(v == "true" || v == "1", std::memory_order_relaxed);
-    } else if (key == "xray") {
-        gXray.store(v == "true" || v == "1", std::memory_order_relaxed);
     } else if (key == "leaveOnHit") {
         gLeaveOnHit.store(v == "true" || v == "1", std::memory_order_relaxed);
     }
@@ -1202,16 +1161,14 @@ public:
         }
         log.info("ClientInputUpdateSystemInternal::tick {:#x}", static_cast<unsigned long long>(gInputUpdateTarget));
 
-        // v0.8.0：禁止交互 / 地下看洞穴 / 隐藏手和界面 / 看见身体 / 自动回魂
+        // v0.8.0：禁止交互 / 隐藏手和界面 / 看见身体 / 自动回魂
         installGuard();
-        gUpdateCullerTarget = hookAt(kUpdateCullerVa, reinterpret_cast<void *>(&updateCullerDetour), &gOrigUpdateCuller);
         gHideHudTarget = hookAt(kGetHideHudVa, reinterpret_cast<void *>(&hideHudDetour), &gOrigHideHud);
         gHideHandTarget = hookAt(kGetHideHandVa, reinterpret_cast<void *>(&hideHandDetour), &gOrigHideHand);
         gVisibilityTarget = hookAt(kVisibilityTickVa, reinterpret_cast<void *>(&visibilityDetour), &gOrigVisibility);
         gEntityEventTarget = hookAt(kEntityEventVa, reinterpret_cast<void *>(&entityEventDetour), &gOrigEntityEvent);
-        log.info("guard {}/{}, culler {:#x}, hideHud {:#x}, hideHand {:#x}, visibility {:#x}, entityEvent {:#x}",
-                 gGuardCount, kGuardCount, static_cast<unsigned long long>(gUpdateCullerTarget),
-                 static_cast<unsigned long long>(gHideHudTarget), static_cast<unsigned long long>(gHideHandTarget),
+        log.info("guard {}/{}, hideHud {:#x}, hideHand {:#x}, visibility {:#x}, entityEvent {:#x}",
+                 gGuardCount, kGuardCount, static_cast<unsigned long long>(gHideHudTarget), static_cast<unsigned long long>(gHideHandTarget),
                  static_cast<unsigned long long>(gVisibilityTarget),
                  static_cast<unsigned long long>(gEntityEventTarget));
 
@@ -1270,7 +1227,6 @@ public:
                 .config("seeBody", "第一人称也能看到自己的身体", pl::modmenu::ConfigType::Toggle, "true")
                 .config("hideHand", "飞行时隐藏手", pl::modmenu::ConfigType::Toggle, "true")
                 .config("hideHud", "飞行时隐藏整个界面（可能连聊天按钮也藏起来）", pl::modmenu::ConfigType::Toggle, "false")
-                .config("xray", "出窍时能看到地下洞穴（关掉遮挡剔除，稍耗性能）", pl::modmenu::ConfigType::Toggle, "true")
                 .config("leaveOnHit", "身体被打时自动回魂", pl::modmenu::ConfigType::Toggle, "true")
                 .config("showHud", "显示诊断文字", pl::modmenu::ConfigType::Toggle, "true")
                 .onConfigChanged(onConfig)
@@ -1289,7 +1245,6 @@ public:
         gWant.store(false, std::memory_order_relaxed);
         gOut.store(false, std::memory_order_relaxed);
         removeGuard();
-        unhookAt(gUpdateCullerTarget, reinterpret_cast<void *>(&updateCullerDetour));
         unhookAt(gHideHudTarget, reinterpret_cast<void *>(&hideHudDetour));
         unhookAt(gHideHandTarget, reinterpret_cast<void *>(&hideHandDetour));
         unhookAt(gVisibilityTarget, reinterpret_cast<void *>(&visibilityDetour));
