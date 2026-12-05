@@ -11,6 +11,11 @@ on:
     branches: [ main ]
   pull_request:
   workflow_dispatch:      # 手动触发（网页上点 Run workflow）
+    inputs:
+      release:
+        description: "构建完成后发布到 Releases（公开下载链接，不用登录）"
+        type: boolean
+        default: false
 
 jobs:
   # ---------------------------------------------------------------
@@ -44,6 +49,8 @@ jobs:
   build:
     needs: logic-test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # 发布 Release 需要
     steps:
       - uses: actions/checkout@v4
 
@@ -90,3 +97,38 @@ jobs:
         with:
           name: SoulFreecam-levipack
           path: SoulFreecam-0.7.0-arm64-v8a.levipack
+
+      # -------------------------------------------------------------
+      # 手动触发且勾选 release 时：发布 Release，附上 .levipack。
+      # Release 附件不用登录就能下载，也不会像 Actions 产物那样过期。
+      # 版本号取自 manifest.json；同名 Release 已存在则只替换附件。
+      # -------------------------------------------------------------
+      - name: 发布 Release
+        if: github.event_name == 'workflow_dispatch' && inputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(jq -r .version manifest.json)
+          FILE="SoulFreecam-${VER}-arm64-v8a.levipack"
+          if gh release view "v${VER}" >/dev/null 2>&1; then
+            gh release upload "v${VER}" "$FILE" --clobber
+          else
+            cat > notes.md <<NOTES
+          灵魂出窍（SoulFreecam）v${VER}，Minecraft 基岩版 **1.26.20** Android（arm64），通过 **LeviLauncher** 加载。
+
+          ## 安装
+          1. 下载下面的 \`${FILE}\`
+          2. 在 LeviLauncher 里导入（有旧版先删掉）
+          3. 进游戏，在聊天栏输入 \`/fc\` 出窍，再输一次回到身体
+
+          ## 操作
+          - 摇杆移动，跳跃上升，潜行下降，滑屏转视角
+          - 出窍时身体留在原地不动
+          - 回到身体时平滑飞回，并恢复出窍前的朝向
+          - 模组菜单里可调飞行速度、最远距离，可关诊断文字
+
+          只适用于 1.26.20，其他版本的游戏不会生效。
+          NOTES
+            gh release create "v${VER}" "$FILE" --target "$GITHUB_SHA" \
+              --title "灵魂出窍 v${VER}" --notes-file notes.md
+          fi
