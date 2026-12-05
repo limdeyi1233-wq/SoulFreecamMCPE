@@ -20,8 +20,12 @@
 // 灵魂出窍时：
 //   * 跳过原函数 → 身体不再跟着视角转，留在原地
 //   * 把灵魂坐标写进 Camera+0x18 → 画面离开身体
-//   * 屏幕按钮「前 / 后 / 上 / 下」控制飞行，滑屏照常转视角
-//   * 摇杆仍然会让身体走动，出窍时别碰摇杆
+//   * 旁观者式操作：摇杆 / 跳 / 潜行 驱动灵魂，身体不动，滑屏转视角
+//     输入来自 MoveInputComponent，取法和游戏自带飞行相机完全一样：
+//       CameraAPI vtable 槽 8（0x8a3d730）第一个 BL = getMoveInput(ClientInstance&)（0xa429c68）
+//       组件 +0x24/+0x28 = 移动向量，+0x00 位集：bit7 跳，bit0 潜行
+//     读完把这些清零，身体就收不到移动输入
+//     ClientInstance 指针来自 hook ClientInstance vtable 槽 24（update）
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -31,6 +35,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <pl/Mod.hpp>
 #include <pl/ModMenu.hpp>
@@ -64,10 +69,15 @@ constexpr std::size_t kCameraPos = 0x38;  // CameraFlyMoveSystem 确认
 constexpr std::size_t kCameraRot = 0x28;  // 已确认
 
 constexpr const char *kModuleId = "soul_freecam";
-constexpr const char *kBtnForward = "soul_freecam.forward";
-constexpr const char *kBtnBack = "soul_freecam.back";
-constexpr const char *kBtnUp = "soul_freecam.up";
-constexpr const char *kBtnDown = "soul_freecam.down";
+// ---- 移动输入（逆向接口）----
+constexpr std::string_view kClientInstanceRtti = "14ClientInstance";
+constexpr std::size_t kClientUpdateSlot = 24;
+constexpr std::string_view kCameraApiRtti = "9CameraAPI";
+constexpr std::size_t kCameraApiFlyInputSlot = 8;
+constexpr std::size_t kMoveInputFlags = 0x00;
+constexpr std::size_t kMoveInputVec = 0x24;
+constexpr unsigned kBitJump = 7;
+constexpr unsigned kBitSneak = 0;
 
 // 在某个地址上就地比对字节签名（"?" 为通配），不扫整个库
 bool matchesAt(std::uintptr_t addr, std::string_view sig) {
@@ -86,6 +96,19 @@ bool matchesAt(std::uintptr_t addr, std::string_view sig) {
         ++k;
     }
     return true;
+}
+
+// 函数开头 bytes 字节内第一条 BL 的目标（没有就 0）
+std::uintptr_t firstBlTarget(std::uintptr_t fn, std::size_t bytes) {
+    const auto *code = reinterpret_cast<const std::uint32_t *>(fn);
+    for (std::size_t i = 0; i < bytes / 4; ++i) {
+        const std::uint32_t insn = code[i];
+        if ((insn >> 26) != 0x25) continue;
+        std::int64_t imm = insn & 0x3FFFFFF;
+        if (imm & 0x2000000) imm -= 0x4000000;
+        return fn + i * 4 + static_cast<std::uintptr_t>(imm * 4);
+    }
+    return 0;
 }
 
 // tick 函数里所有 BL 的目标中（跳过只有一条 B 的跳板），找出符合签名的那个。
@@ -112,6 +135,89 @@ UpdatePlayerFromCameraFn gOrig = nullptr;
 std::uintptr_t gTarget = 0;
 const char *gTargetSource = "none";
 
+// ---- 会写 CameraComponent 的相机系统（RTTI 父类 Write<> 里含 CameraComponent）----
+// v0.3.0 真机：/fc 生效但画面不动 —— 说明 UpdatePlayerFromCamera 之后还有系统
+// 按身体位置重算了 +0x38。所以在这些系统的 tick（vtable 槽 6）之后再把灵魂坐标写回去，
+// 哪个系统最后跑，最终都是我们的值。
+constexpr const char *kCameraWriterRtti[] = {
+    // CameraBobSystem::tick  (tick 0x8a622c4)
+    "34StrictTickingSystemFunctionAdapterIXadL_ZN15CameraBobSystem4tickERK5ViewTI19StrictEntity"
+    "ContextJ7IncludeIJN13VanillaCamera18CameraBobComponentEEEN15MinecraftCamera15CameraCompone"
+    "ntENS7_21CameraAttachComponentEEERK14OptionalGlobalI18CameraAPIComponentERKSD_I25VanillaCa"
+    "meraAPIComponentEEEJEE",
+    // CameraSetPositionSystem::cameraSetPosSystem  (tick 0x11e87a38)
+    "34StrictTickingSystemFunctionAdapterIXadL_ZN23CameraSetPositionSystem18cameraSetPosSystemE"
+    "RK5ViewTI19StrictEntityContextJKN15MinecraftCamera31CameraAdjustedPositionComponentENS3_15"
+    "CameraComponentEEERKS1_IS2_JNS3_21CameraTargetComponentES6_NS3_32TargetCameraOrientationCo"
+    "mponentEEEEEJEE",
+    // CameraShakeApplyToCameraSystemUtil::_tickCameraShakeApplyToCamera  (tick 0x11e8bda4)
+    "34StrictTickingSystemFunctionAdapterIXadL_ZN34CameraShakeApplyToCameraSystemUtil29_tickCam"
+    "eraShakeApplyToCameraERK5ViewTI19StrictEntityContextJ7IncludeIJN15MinecraftCamera21ActiveC"
+    "ameraComponentEEEKNS4_27CameraShakeSupportComponentEEERKS1_IS2_JS3_IJNS4_19GameCameraCompo"
+    "nentEEENS4_15CameraComponentEEERK14OptionalGlobalI18CameraAPIComponentEEEJEE",
+    // CameraSplineSystem::_tick  (tick 0x11e8d5a8)
+    "34StrictTickingSystemFunctionAdapterIXadL_ZN18CameraSplineSystem5_tickERK5ViewTI19StrictEn"
+    "tityContextJ7ExcludeIJN15MinecraftCamera29CameraSetUpAnimationComponentEEE7IncludeIJNS4_33"
+    "CameraCalculateAnimationComponentENS4_15CameraComponentENS4_25StationaryCameraComponentEEE"
+    "NS4_28CameraAnimationDataComponentENS4_31CameraAnimationStorageComponentEEERKS1_IS2_JS6_S7"
+    "_IJS8_SA_EES9_SC_EERKS1_IS2_JS7_IJS5_EESC_SD_EERK14EntityModifierIJS5_S8_EERKSP_IJS8_SD_EE"
+    "RK14OptionalGlobalINS4_19CameraTimeComponentEEEEJEE",
+    // CameraTargetSystem::cameraTargetSystem  (tick 0x11e92808)
+    "34StrictTickingSystemFunctionAdapterIXadL_ZN18CameraTargetSystem18cameraTargetSystemERK5Vi"
+    "ewTI19StrictEntityContextJ7IncludeIJN15MinecraftCamera25StationaryCameraComponentEEENS4_15"
+    "CameraComponentENS4_21CameraTargetComponentENS4_26CameraInstructionComponentENS4_29CameraT"
+    "argetSettingsComponentE8OptionalIKNS4_34TargetCameraRotationLimitComponentEEEERK14EntityMo"
+    "difierIJS8_NS4_31TargetCameraOutOfRangeComponentEEERK14OptionalGlobalIK18CameraAPIComponen"
+    "tEEEJEE",
+    // StationaryCameraSystem::stationaryCameraSystem  (tick 0x11e975d0)
+    "34StrictTickingSystemFunctionAdapterIXadL_ZN22StationaryCameraSystem22stationaryCameraSyst"
+    "emERK5ViewTI19StrictEntityContextJN15MinecraftCamera15CameraComponentENS3_25StationaryCame"
+    "raComponentE7ExcludeIJNS3_26CameraInstructionComponentENS3_21CameraTargetComponentEEEEERKS"
+    "1_IS2_JS4_S7_S5_S6_IJS8_EEEEEEJEE",
+    // StrictTickingSystemFunctionAdapter<&(void CameraAvoi  (tick 0x11eb68b0)
+    "34StrictTickingSystemFunctionAdapterIXadL_ZN21CameraAvoidanceSystem4tickILb1EEEvRK5ViewTI1"
+    "9StrictEntityContextJN15MinecraftCamera21CameraOffsetComponentENS4_29CameraLookAtPositionC"
+    "omponentENS0_26CameraAvoidanceViewFiltersIXT_EE6CameraEEERKS2_IS3_JS6_S9_7ExcludeIJS5_EEEE"
+    "RKS2_IS3_JNS4_15CameraComponentENS0_14AvoidanceCacheENS8_9AvoidanceESD_IJNS4_20CameraOrbit"
+    "ComponentEEEEERKS2_IS3_JSI_SL_SJ_SK_EERKNS8_4MainERK14OptionalGlobalINS4_19CameraTimeCompo"
+    "nentEERKSW_I18CameraAPIComponentERK14EntityModifierIJSJ_EEEEJEE",
+    // StrictTickingSystemFunctionAdapter<&(void CameraAvoi  (tick 0x11eb835c)
+    "34StrictTickingSystemFunctionAdapterIXadL_ZN21CameraAvoidanceSystem4tickILb0EEEvRK5ViewTI1"
+    "9StrictEntityContextJN15MinecraftCamera21CameraOffsetComponentENS4_29CameraLookAtPositionC"
+    "omponentENS0_26CameraAvoidanceViewFiltersIXT_EE6CameraEEERKS2_IS3_JS6_S9_7ExcludeIJS5_EEEE"
+    "RKS2_IS3_JNS4_15CameraComponentENS0_14AvoidanceCacheENS8_9AvoidanceESD_IJNS4_20CameraOrbit"
+    "ComponentEEEEERKS2_IS3_JSI_SL_SJ_SK_EERKNS8_4MainERK14OptionalGlobalINS4_19CameraTimeCompo"
+    "nentEERKSW_I18CameraAPIComponentERK14EntityModifierIJSJ_EEEEJEE",
+    // CameraBlendSystem::_tick  (tick 0x11ebbb90)
+    "34StrictTickingSystemFunctionAdapterIXadL_ZN17CameraBlendSystem5_tickERK5ViewTI19StrictEnt"
+    "ityContextJN15MinecraftCamera15CameraComponentENS3_25CameraBlendStateComponentEEERK14Optio"
+    "nalGlobalINS3_19CameraTimeComponentEEEEJEE",
+};
+constexpr std::size_t kCameraWriterCount = sizeof(kCameraWriterRtti) / sizeof(kCameraWriterRtti[0]);
+using TickFn = void (*)(void *, void *, void *, void *);
+TickFn gWriterOrig[kCameraWriterCount]{};
+std::uintptr_t gWriterTarget[kCameraWriterCount]{};
+int gWriterHooked = 0;
+
+// 出窍时：当前激活相机的 CameraComponent 指针和灵魂坐标（游戏线程读写）
+void *gActiveCam = nullptr;
+soul::Vec3 gSoulPos{};
+bool gSoulOn = false;
+
+template <std::size_t N>
+void writerTickDetour(void *a, void *b, void *c, void *d) {
+    if (gWriterOrig[N]) gWriterOrig[N](a, b, c, d);
+    if (gSoulOn && gActiveCam) {
+        *reinterpret_cast<soul::Vec3 *>(static_cast<char *>(gActiveCam) + 0x38) = gSoulPos;
+    }
+}
+
+template <std::size_t... I>
+constexpr std::array<void *, sizeof...(I)> makeWriterDetours(std::index_sequence<I...>) {
+    return {reinterpret_cast<void *>(&writerTickDetour<I>)...};
+}
+const auto kWriterDetours = makeWriterDetours(std::make_index_sequence<kCameraWriterCount>{});
+
 // ---- /fc 指令：LoopbackPacketSender::send(Packet&) ----
 constexpr std::string_view kSenderRtti = "20LoopbackPacketSender";
 constexpr std::size_t kSenderSendSlot = 3;
@@ -122,7 +228,37 @@ std::uintptr_t gSendTarget = 0;
 
 // ---- 按钮线程写、游戏线程读 ----
 std::atomic<bool> gWant{false};
-std::atomic<bool> gFwd{false}, gBack{false}, gUp{false}, gDown{false};
+using ClientUpdateFn = std::uintptr_t (*)(void *, void *, void *, void *);
+ClientUpdateFn gOrigClientUpdate = nullptr;
+std::uintptr_t gClientUpdateTarget = 0;
+std::atomic<void *> gClient{nullptr};
+using GetMoveInputFn = void *(*)(void *client);
+GetMoveInputFn gGetMoveInput = nullptr;
+soul::Input gLastInput{};
+
+std::uintptr_t clientUpdateDetour(void *self, void *a, void *b, void *c) {
+    gClient.store(self, std::memory_order_relaxed);
+    return gOrigClientUpdate ? gOrigClientUpdate(self, a, b, c) : 0;
+}
+
+// 读一次移动输入，并把它从身体那边「吃掉」
+soul::Input takeMoveInput() {
+    soul::Input in{};
+    void *client = gClient.load(std::memory_order_relaxed);
+    if (!client || !gGetMoveInput) return in;
+    auto *comp = static_cast<char *>(gGetMoveInput(client));
+    if (!comp) return in;
+    auto *flags = reinterpret_cast<std::uint32_t *>(comp + kMoveInputFlags);
+    auto *move = reinterpret_cast<float *>(comp + kMoveInputVec);
+    in.localX = -move[0];
+    in.localZ = -move[1];
+    if (*flags & (1u << kBitJump)) in.vertical += 1.f;
+    if (*flags & (1u << kBitSneak)) in.vertical -= 1.f;
+    move[0] = 0.f;
+    move[1] = 0.f;
+    *flags &= ~((1u << kBitJump) | (1u << kBitSneak));
+    return in;
+}
 std::atomic<float> gSpeed{8.f};
 std::atomic<float> gMaxDist{64.f};
 std::atomic<bool> gShowHud{true};
@@ -146,10 +282,14 @@ void drawHud() {
         pl::modmenu::submitDrawCommands(kModuleId, {});
         return;
     }
-    char l1[128], l2[128], l3[128];
-    std::snprintf(l1, sizeof l1, "SOUL %s  via:%s  fc:%d  check:%d/%d  calls:%u",
+    char l1[160], l2[128], l3[128];
+    std::snprintf(l1, sizeof l1,
+                  "SOUL %s  via:%s  fc:%d  w:%d/%d  ci:%d mi:%d  check:%d/%d  in:%.1f %.1f %.1f  calls:%u",
                   gSoul.active() ? "ON" : "off", gTargetSource, gSendTarget ? 1 : 0,
-                  gValidator.progress(), soul::PosValidator::kNeeded, gCalls);
+                  gWriterHooked, static_cast<int>(kCameraWriterCount),
+                  gClient.load(std::memory_order_relaxed) ? 1 : 0, gGetMoveInput ? 1 : 0,
+                  gValidator.progress(), soul::PosValidator::kNeeded, gLastInput.localX,
+                  gLastInput.localZ, gLastInput.vertical, gCalls);
     const soul::Vec3 p = gSoul.active() ? gSoul.position() : gLastCam;
     std::snprintf(l2, sizeof l2, "cam %.1f %.1f %.1f  dist %.1f", p.x, p.y, p.z,
                   gSoul.active() ? gSoul.distance() : 0.f);
@@ -179,6 +319,8 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
             gSoul.stop();
             gWant.store(false, std::memory_order_relaxed);
         }
+        gSoulOn = false;
+        gActiveCam = nullptr;
         gValidator.reset();
         dt = 0.f;
     }
@@ -209,17 +351,20 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
         }
     } else if (!want) {
         gSoul.stop();
+        gSoulOn = false;
+        gActiveCam = nullptr;
         notice("soul: back to body");
     }
 
     if (gSoul.active()) {
-        const soul::Input in{gFwd.load(std::memory_order_relaxed),
-                             gBack.load(std::memory_order_relaxed),
-                             gUp.load(std::memory_order_relaxed),
-                             gDown.load(std::memory_order_relaxed)};
+        const soul::Input in = takeMoveInput();
+        gLastInput = in;
         const soul::Settings st{gSpeed.load(std::memory_order_relaxed),
                                 gMaxDist.load(std::memory_order_relaxed)};
         *pos = gSoul.step(*rot, in, dt, st);
+        gActiveCam = camera;
+        gSoulPos = *pos;
+        gSoulOn = true;
         if (gCalls % 6 == 0) drawHud();
         return;  // 不调原函数：身体不跟着视角转
     }
@@ -277,19 +422,6 @@ void sendDetour(void *self, void *packet) {
     if (gOrigSend) gOrigSend(self, packet);
 }
 
-void onButton(std::string_view id, pl::modmenu::ButtonEvent ev, float value) {
-    using pl::modmenu::ButtonEvent;
-    (void)value;
-    std::atomic<bool> *flag = id == kBtnForward ? &gFwd
-                              : id == kBtnBack  ? &gBack
-                              : id == kBtnUp    ? &gUp
-                              : id == kBtnDown  ? &gDown
-                                                : nullptr;
-    if (!flag) return;
-    if (ev == ButtonEvent::Down) flag->store(true, std::memory_order_relaxed);
-    if (ev == ButtonEvent::Up) flag->store(false, std::memory_order_relaxed);
-}
-
 void onConfig(std::string_view, std::string_view key, std::string_view value) {
     const std::string v(value);
     if (key == "speed") {
@@ -305,15 +437,6 @@ void onConfig(std::string_view, std::string_view key, std::string_view value) {
 
 void onModuleToggle(std::string_view, bool enabled) {
     if (!enabled) gWant.store(false, std::memory_order_relaxed);
-}
-
-bool registerHoldButton(const char *id, const char *name, const char *label) {
-    return pl::modmenu::ButtonBuilder(id, name)
-        .moduleId(kModuleId)
-        .label(label)
-        .behavior(pl::modmenu::ButtonBehavior::Hold)
-        .onEvent(onButton)
-        .registerButton();
 }
 
 class SoulMod {
@@ -337,6 +460,35 @@ public:
         } else {
             log.error("LoopbackPacketSender vtable not found, /fc unavailable");
         }
+        // 移动输入：ClientInstance::update 抓 this；CameraAPI 槽 8 里第一个 BL = getMoveInput
+        gClientUpdateTarget = pl::memory::resolveVtableFunction(kClientInstanceRtti, kClientUpdateSlot, kLib);
+        if (gClientUpdateTarget &&
+            pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(gClientUpdateTarget),
+                             reinterpret_cast<pl::memory::FuncPtr>(&clientUpdateDetour),
+                             reinterpret_cast<pl::memory::FuncPtr *>(&gOrigClientUpdate)) != 0) {
+            gClientUpdateTarget = 0;
+        }
+        if (const std::uintptr_t flyInput =
+                pl::memory::resolveVtableFunction(kCameraApiRtti, kCameraApiFlyInputSlot, kLib)) {
+            gGetMoveInput = reinterpret_cast<GetMoveInputFn>(firstBlTarget(flyInput, 0x40));
+        }
+        log.info("ClientInstance::update {:#x}, getMoveInput {:#x}",
+                 static_cast<unsigned long long>(gClientUpdateTarget),
+                 static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(gGetMoveInput)));
+
+        // 相机系统 tick（之后把灵魂坐标写回 +0x38）
+        for (std::size_t i = 0; i < kCameraWriterCount; ++i) {
+            const std::uintptr_t t = pl::memory::resolveVtableFunction(kCameraWriterRtti[i], 6, kLib);
+            if (!t) continue;
+            if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(t),
+                                 reinterpret_cast<pl::memory::FuncPtr>(kWriterDetours[i]),
+                                 reinterpret_cast<pl::memory::FuncPtr *>(&gWriterOrig[i])) == 0) {
+                gWriterTarget[i] = t;
+                ++gWriterHooked;
+            }
+        }
+        log.info("camera writer systems hooked: {}/{}", gWriterHooked, kCameraWriterCount);
+
         // 1) 逆向接口：RTTI → 系统适配器 vtable 槽 6（tick）→ tick 里调用的、
         //    且字节符合签名的那个函数（就地比对，不扫整个库）
         std::uintptr_t viaRtti = 0;
@@ -380,26 +532,31 @@ public:
                 .config("maxDistance", "最远距离（格）", pl::modmenu::ConfigType::SliderFloat, "64", "8", "256")
                 .config("showHud", "显示诊断文字", pl::modmenu::ConfigType::Toggle, "true")
                 .onConfigChanged(onConfig)
-                .registerModule() &&
-            registerHoldButton(kBtnForward, "灵魂前进", "前") &&
-            registerHoldButton(kBtnBack, "灵魂后退", "后") &&
-            registerHoldButton(kBtnUp, "灵魂上升", "上") &&
-            registerHoldButton(kBtnDown, "灵魂下降", "下");
+                .registerModule();
         if (!ok) self().getLogger().error("failed to register menu/buttons");
         return true;
     }
 
     bool disable() {
         gWant.store(false, std::memory_order_relaxed);
-        for (const char *id : {kBtnForward, kBtnBack, kBtnUp, kBtnDown}) {
-            pl::modmenu::unregisterButton(id);
-        }
         pl::modmenu::unregisterModule(kModuleId);
         return true;
     }
 
     bool unload() {
         gWant.store(false, std::memory_order_relaxed);
+        if (gClientUpdateTarget) {
+            pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gClientUpdateTarget),
+                               reinterpret_cast<pl::memory::FuncPtr>(&clientUpdateDetour));
+            gClientUpdateTarget = 0;
+        }
+        for (std::size_t i = 0; i < kCameraWriterCount; ++i) {
+            if (!gWriterTarget[i]) continue;
+            pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gWriterTarget[i]),
+                               reinterpret_cast<pl::memory::FuncPtr>(kWriterDetours[i]));
+            gWriterTarget[i] = 0;
+        }
+        gWriterHooked = 0;
         if (gSendTarget) {
             pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gSendTarget),
                                reinterpret_cast<pl::memory::FuncPtr>(&sendDetour));

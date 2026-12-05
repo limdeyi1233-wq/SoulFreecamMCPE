@@ -31,7 +31,7 @@ int main() {
     // 没开时 step 不动
     {
         Soul so;
-        const Vec3 p = so.step(Quat{}, Input{true}, 1.f, Settings{});
+        const Vec3 p = so.step(Quat{}, Input{0, -1, 0}, 1.f, Settings{});
         CHECK(!so.active() && near(p.z, 0));
     }
     // 向前飞 1 秒 = speed 格
@@ -40,7 +40,7 @@ int main() {
         so.start({10, 64, 10});
         Settings st;
         st.speed = 8;
-        const Vec3 p = so.step(Quat{}, Input{true, false, false, false}, 1.f, st);
+        const Vec3 p = so.step(Quat{}, Input{0, -1, 0}, 1.f, st);
         CHECK(near(p.x, 10) && near(p.y, 64) && near(p.z, 2));
     }
     // 前+上 归一化：总位移仍为 speed*dt
@@ -49,7 +49,7 @@ int main() {
         so.start({0, 64, 0});
         Settings st;
         st.speed = 10;
-        so.step(Quat{}, Input{true, false, true, false}, 0.5f, st);
+        so.step(Quat{}, Input{0, -1, 1}, 0.5f, st);
         CHECK(near(so.distance(), 5.f, 1e-3f));
     }
     // 半径拴绳
@@ -59,9 +59,21 @@ int main() {
         Settings st;
         st.speed = 100;
         st.maxDistance = 16;
-        for (int i = 0; i < 10; ++i) so.step(Quat{}, Input{false, false, true, false}, 1.f, st);
+        for (int i = 0; i < 10; ++i) so.step(Quat{}, Input{0, 0, 1}, 1.f, st);
         CHECK(near(so.distance(), 16.f, 1e-3f));
         CHECK(near(so.position().y, 80.f, 1e-3f));
+    }
+    // 摇杆推一半 = 半速；视角转 90° 后前进方向跟着转，竖直不受视角影响
+    {
+        Soul so;
+        so.start({0, 64, 0});
+        Settings st;
+        st.speed = 10;
+        const float r = std::sqrt(0.5f);
+        so.step(Quat{0, r, 0, r}, Input{0, -0.5f, 0}, 1.f, st);
+        CHECK(near(so.position().x, -5.f, 1e-3f) && near(so.position().z, 0.f, 1e-3f));
+        so.step(Quat{0, r, 0, r}, Input{0, 0, -1}, 0.5f, st);
+        CHECK(near(so.position().y, 59.f, 1e-3f));
     }
     // 关掉后保持 inactive
     {

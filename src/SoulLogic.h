@@ -32,8 +32,13 @@ inline Vec3 rotate(const Quat &q, Vec3 v) {
 // 游戏里的「前方」是 (0,0,-1) 经相机朝向旋转（常量在 .data 0x14043268）
 inline Vec3 forwardOf(const Quat &q) { return rotate(q, {0.f, 0.f, -1.f}); }
 
+// 和游戏自带的飞行相机（CameraAPI vtable 槽 8，0x8a3d730）同一套约定：
+// localX / localZ 是相机局部坐标里的水平移动（已取反，前进 = localZ -1），
+// vertical 是世界 Y 方向（跳 +1，潜行 -1）
 struct Input {
-    bool forward{}, back{}, up{}, down{};
+    float localX{};
+    float localZ{};
+    float vertical{};
 };
 
 struct Settings {
@@ -94,14 +99,11 @@ public:
     // 每帧调用：按输入移动灵魂，返回要写进相机的坐标
     Vec3 step(const Quat &look, const Input &in, float dt, const Settings &s) {
         if (!mActive) return mPos;
-        Vec3 dir{};
-        const Vec3 fwd = forwardOf(look);
-        if (in.forward) dir = dir + fwd;
-        if (in.back) dir = dir - fwd;
-        if (in.up) dir.y += 1.f;
-        if (in.down) dir.y -= 1.f;
+        Vec3 dir = rotate(look, {in.localX, 0.f, in.localZ});
+        dir.y += in.vertical;
         const float len = length(dir);
-        if (len > 1e-4f) mPos = mPos + dir * (s.speed * dt / len);
+        // 摇杆推一半就半速；超过 1 的（斜推 + 上升）归一化
+        if (len > 1e-4f) mPos = mPos + dir * (s.speed * dt / (len > 1.f ? len : 1.f));
 
         // 拴在身体上：超出半径就拉回边界
         const Vec3 off = mPos - mAnchor;
