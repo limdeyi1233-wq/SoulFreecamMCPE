@@ -18,7 +18,7 @@ Minecraft 基岩版 Android 原生模组，通过 **LeviLauncher + preloader-and
 - v0.6.0 真机：身体仍会走。
 - v0.6.0 真机截图：iu 工作，游戏「位置」显示身体没动；body drift 诊断是错的（第 11 节）。
 - **v0.6.2 真机通过**：出窍前、飞行中、回来后游戏「位置」都是 -39,91,180，身体不动；飞回身体正常。
-- v0.7.0（待真机测）：回到身体时恢复出窍前的朝向（CameraDirectLookComponent，第 12 节）。
+- **v0.7.0 真机通过**：出窍 look:1、回来 look:2，视角和出窍前完全一致；身体位置不变（第 12 节）。
 - 代码在分支 `rewrite/soul-freecam`（PR #2，未合并）。旧 PR #1（`fix/freecam-camera-hook`）作废，可关闭。
 - `main` 上是旧版（鞘翅/早期灵魂出窍），只作历史参考。
 
