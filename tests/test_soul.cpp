@@ -174,22 +174,6 @@ int main() {
         for (int i = 0; i < 100 && !arrived; ++i) arrived = so.stepReturn({0, 64, 0}, 0.1f, r);
         CHECK(arrived && near(so.position().z, 0.f));
     }
-    // BodyTracker：忽略我们自己写的值；记录偏离
-    {
-        BodyTracker b;
-        const Vec3 ours{100, 70, 100};
-        b.observe(ours, ours);
-        CHECK(!b.valid());
-        b.observe({0, 65.6f, 0}, ours);
-        CHECK(b.valid() && near(b.drift(), 0.f));
-        b.observe({0, 65.6f, 2}, ours);
-        CHECK(near(b.drift(), 2.f) && near(b.maxDrift(), 2.f));
-        b.observe({0, 65.6f, 1}, ours);
-        CHECK(near(b.drift(), 1.f) && near(b.maxDrift(), 2.f));
-        b.observe({0, 0, 0}, ours);  // 非法值忽略
-        CHECK(near(b.last().z, 1.f));
-    }
-
     if (gFail) {
         std::printf("%d 项失败\n", gFail);
         return 1;

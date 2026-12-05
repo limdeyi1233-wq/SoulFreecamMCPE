@@ -20,8 +20,7 @@
 // 灵魂出窍时：
 //   * 跳过原函数 → 身体不再跟着视角转，留在原地
 //   * 把灵魂坐标写进 CameraComponent+0x38 → 画面离开身体
-//   * 再输 /fc：灵魂平滑飞回身体那边的相机位置（相机系统按身体算出的 +0x38，
-//     在写回前读到），到了才恢复身体控制；飞回途中再输 /fc 可以接着飞
+//   * 再输 /fc：灵魂平滑飞回出窍时的位置，到了才恢复身体控制；飞回途中再输 /fc 可以接着飞
 //   * 旁观者式操作：摇杆 / 跳 / 潜行 驱动灵魂，身体不动，滑屏转视角
 //     输入来自 MoveInputComponent，取法和游戏自带飞行相机完全一样：
 //       CameraAPI vtable 槽 8（0x8a3d730）第一个 BL = getMoveInput(ClientInstance&)（0xa429c68）
@@ -73,7 +72,7 @@ constexpr std::size_t kCameraPos = 0x38;  // CameraFlyMoveSystem 确认
 constexpr std::size_t kCameraRot = 0x28;  // 已确认
 
 constexpr const char *kModuleId = "soul_freecam";
-constexpr const char *kVersion = "0.6.1";
+constexpr const char *kVersion = "0.6.2";
 // ---- 移动输入（逆向接口）----
 constexpr std::string_view kClientInstanceRtti = "14ClientInstance";
 constexpr std::size_t kClientUpdateSlot = 24;
@@ -227,14 +226,12 @@ int gWriterHooked = 0;
 void *gActiveCam = nullptr;
 soul::Vec3 gSoulPos{};
 bool gSoulOn = false;
-soul::BodyTracker gBody;  // 身体那边的相机位置（诊断 + 飞回的目标）
 
 template <std::size_t N>
 void writerTickDetour(void *a, void *b, void *c, void *d) {
     if (gWriterOrig[N]) gWriterOrig[N](a, b, c, d);
     if (gSoulOn && gActiveCam) {
         auto *pos = reinterpret_cast<soul::Vec3 *>(static_cast<char *>(gActiveCam) + kCameraPos);
-        gBody.observe(*pos, gSoulPos);  // 系统按身体算出的值，先记下再覆盖
         *pos = gSoulPos;
     }
 }
@@ -351,10 +348,10 @@ void drawHud() {
         return;
     }
     char l0[160], l1[192], l2[192], l3[128];
-    // 第一行放最重要的：版本、状态、截输入次数、身体偏移（方便截图/口述）
-    std::snprintf(l0, sizeof l0, "SoulFreecam v%s  %s  iu:%d/%u  body:%.2f max:%.2f", kVersion,
+    // 第一行放最重要的：版本、状态、截输入次数、离身体多远（方便截图/口述）
+    std::snprintf(l0, sizeof l0, "SoulFreecam v%s  %s  iu:%d/%u  dist:%.1f", kVersion,
                   gSoul.returning() ? "RETURN" : gSoul.active() ? "OUT" : "off", gInputUpdateTarget ? 1 : 0,
-                  gInputTicks.load(std::memory_order_relaxed), gBody.drift(), gBody.maxDrift());
+                  gInputTicks.load(std::memory_order_relaxed), gSoul.active() ? gSoul.distance() : 0.f);
     std::snprintf(l1, sizeof l1,
                   "SOUL %s  via:%s  fc:%d  w:%d/%d  ci:%d mi:%d iu:%d/%u  check:%d/%d  in:%.1f %.1f %.1f  calls:%u",
                   gSoul.active() ? "ON" : "off", gTargetSource, gSendTarget ? 1 : 0,
@@ -364,10 +361,8 @@ void drawHud() {
                   gValidator.progress(), soul::PosValidator::kNeeded, gLastInput.localX,
                   gLastInput.localZ, gLastInput.vertical, gCalls);
     const soul::Vec3 p = gSoul.active() ? gSoul.position() : gLastCam;
-    std::snprintf(l2, sizeof l2, "cam %.1f %.1f %.1f  dist %.1f  %s  body drift %.2f (max %.2f)%s", p.x,
-                  p.y, p.z, gSoul.active() ? gSoul.distance() : 0.f,
-                  gSoul.returning() ? "RETURN" : gSoul.active() ? "OUT" : "-", gBody.drift(), gBody.maxDrift(),
-                  gBody.valid() ? "" : " ?");
+    const soul::Vec3 b = gSoul.anchor();
+    std::snprintf(l2, sizeof l2, "cam %.1f %.1f %.1f  body(start) %.1f %.1f %.1f", p.x, p.y, p.z, b.x, b.y, b.z);
     const bool showNotice = std::chrono::steady_clock::now() < gNoticeUntil;
     std::snprintf(l3, sizeof l3, "%s", showNotice ? gNotice.c_str() : "");
 
@@ -376,7 +371,7 @@ void drawHud() {
     for (int i = 0; i < 4; ++i) {
         cmds[i].type = pl::modmenu::DrawCommandType::Text;
         cmds[i].x = 24.f;
-        cmds[i].y = 120.f + 22.f * static_cast<float>(i);
+        cmds[i].y = 240.f + 22.f * static_cast<float>(i);  // 放在游戏「位置」框下面，别被挡住
         cmds[i].size = i == 0 ? 18.f : 14.f;
         cmds[i].color = i == 3 ? 0xFFFFD040u : (gSoul.active() ? 0xFF80E0FFu : 0xFFFFFFFFu);
         cmds[i].text = texts[i];
@@ -398,7 +393,6 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
         gSoulOn = false;
         gActiveCam = nullptr;
         gValidator.reset();
-        gBody.reset();
         dt = 0.f;
     }
     if (dt > 0.1f) dt = 0.1f;
@@ -419,8 +413,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
         if (want) {
             if (gValidator.ok()) {
                 gSoul.start(*pos);
-                gBody.reset();
-                setEatInput(true);
+                        setEatInput(true);
                 notice("soul: out of body");
             } else {
                 gWant.store(false, std::memory_order_relaxed);
@@ -450,8 +443,10 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
         gLastInput = in;
         bool arrived = false;
         if (gSoul.returning()) {
-            // 目标 = 身体那边当前的相机位置（身体如果被推走/掉下去也能追上）；没看到过就回出发点
-            arrived = gSoul.stepReturn(gBody.valid() ? gBody.last() : gSoul.anchor(), dt);
+            // 目标 = 出窍时的相机位置。v0.5/0.6 用「相机系统算出的值」当身体位置是错的：
+            // 有的系统（Avoidance/Blend）拿当前 +0x38 做输入，算出来的值跟着灵魂走（真机 drift 61 格，
+            // 而游戏自己的坐标显示身体一直没动）。
+            arrived = gSoul.stepReturn(gSoul.anchor(), dt);
             *pos = gSoul.position();
         } else {
             const soul::Settings st{gSpeed.load(std::memory_order_relaxed),

@@ -164,34 +164,4 @@ private:
     Vec3 mPos{};
 };
 
-// 从相机写回系统里「看到」身体的相机位置：
-// 系统 tick 跑完后，+0x38 如果不等于我们上次写的灵魂坐标，就是游戏按身体重算出来的值。
-// 记下出窍后第一次看到的值作为参考，之后的偏离 = 身体被挪动了多少（诊断用）。
-class BodyTracker {
-public:
-    void reset() { *this = BodyTracker{}; }
-    // written = 本帧系统跑完后的 +0x38；ours = 我们写进去的灵魂坐标
-    void observe(Vec3 written, Vec3 ours) {
-        if (written.x == ours.x && written.y == ours.y && written.z == ours.z) return;
-        if (!plausibleWorldPos(written)) return;
-        mLast = written;
-        if (!mHasRef) {
-            mRef = written;
-            mHasRef = true;
-        }
-        const float d = length(written - mRef);
-        if (d > mMaxDrift) mMaxDrift = d;
-    }
-    [[nodiscard]] bool valid() const { return mHasRef; }
-    [[nodiscard]] Vec3 last() const { return mLast; }
-    [[nodiscard]] float drift() const { return mHasRef ? length(mLast - mRef) : 0.f; }
-    [[nodiscard]] float maxDrift() const { return mMaxDrift; }
-
-private:
-    bool mHasRef{};
-    Vec3 mRef{};
-    Vec3 mLast{};
-    float mMaxDrift{};
-};
-
 }  // namespace soul
