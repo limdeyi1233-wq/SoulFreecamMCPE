@@ -7,7 +7,7 @@ Minecraft 基岩版 Android 原生模组：灵魂离开身体自由飞行，身�
 
 ## 下载
 
-**[最新版下载（Releases）](https://github.com/limdeyi1233-wq/deepseek/releases/latest)** —— 不用登录 GitHub。
+**[最新版下载（Releases）](https://github.com/limdeyi1233-wq/SoulFreecamMCPE/releases/latest)** —— 不用登录 GitHub。
 
 ## 怎么用
 
