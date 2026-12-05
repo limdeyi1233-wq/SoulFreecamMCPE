@@ -194,6 +194,8 @@ std::atomic<float> gPlayerY{0.f};
 std::atomic<float> gPlayerZ{0.f};
 // 自动探测到的「相机坐标」在 LevelRenderer 里的偏移（-1 = 还没找到）
 std::atomic<int> gCamPosOffset{-1};
+// 0 = LevelRendererPlayer 里，1 = LevelRenderer 里
+std::atomic<int> gCamPosBase{-1};
 
 // 只在「没覆盖相机」的帧里更新，作为 Freecam 的锚点
 std::atomic<float> gPlayerPosX{0.f};
@@ -254,13 +256,18 @@ void *clientInstanceUpdateDetour(void *client, bool a2) {
             gPlayerZ.store(pp.z, std::memory_order_relaxed);
 
             if (gCamPosOffset.load(std::memory_order_relaxed) < 0) {
-                if (void *lr = readField<void *>(client, kClientInstanceLevelRenderer)) {
+                void *candidates[2] = {getLevelRendererPlayer(client),
+                                       readField<void *>(client, kClientInstanceLevelRenderer)};
+                for (int b = 0; b < 2 && gCamPosOffset.load(std::memory_order_relaxed) < 0; ++b) {
+                    if (!candidates[b]) continue;
                     for (int off = 0; off < 0x2000; off += 4) {
-                        const auto v = readField<RawVec3>(lr, static_cast<std::size_t>(off));
+                        const auto v = readField<RawVec3>(candidates[b],
+                                                          static_cast<std::size_t>(off));
                         const bool sameXZ =
-                            std::fabs(v.x - pp.x) < 0.05f && std::fabs(v.z - pp.z) < 0.05f;
-                        const bool above = v.y > pp.y - 0.2f && v.y < pp.y + 2.5f;
+                            std::fabs(v.x - pp.x) < 0.5f && std::fabs(v.z - pp.z) < 0.5f;
+                        const bool above = v.y > pp.y - 0.5f && v.y < pp.y + 2.5f;
                         if (sameXZ && above) {
+                            gCamPosBase.store(b, std::memory_order_relaxed);
                             gCamPosOffset.store(off, std::memory_order_relaxed);
                             break;
                         }
@@ -284,9 +291,29 @@ void *clientInstanceUpdateDetour(void *client, bool a2) {
         }
 
         if (gOverrideCam.load(std::memory_order_relaxed)) {
-            camPos->x = gTargetCamX.load(std::memory_order_relaxed);
-            camPos->y = gTargetCamY.load(std::memory_order_relaxed);
-            camPos->z = gTargetCamZ.load(std::memory_order_relaxed);
+            const float tx = gTargetCamX.load(std::memory_order_relaxed);
+            const float ty = gTargetCamY.load(std::memory_order_relaxed);
+            const float tz = gTargetCamZ.load(std::memory_order_relaxed);
+
+            const int detected = gCamPosOffset.load(std::memory_order_relaxed);
+            const int base = gCamPosBase.load(std::memory_order_relaxed);
+            void *target_obj = nullptr;
+            if (base == 0) {
+                target_obj = getLevelRendererPlayer(client);
+            } else if (base == 1) {
+                target_obj = readField<void *>(client, kClientInstanceLevelRenderer);
+            }
+            if (detected >= 0 && target_obj) {
+                auto *cam = reinterpret_cast<RawVec3 *>(static_cast<char *>(target_obj) + detected);
+                cam->x = tx;
+                cam->y = ty;
+                cam->z = tz;
+            } else {
+                // 还没探测到就先写老位置（Gemini 给的 0x614）
+                camPos->x = tx;
+                camPos->y = ty;
+                camPos->z = tz;
+            }
         }
     }
 
@@ -557,10 +584,12 @@ void update_hud() {
                   gPlayerY.load(std::memory_order_relaxed),
                   gPlayerZ.load(std::memory_order_relaxed));
     const int co = gCamPosOffset.load(std::memory_order_relaxed);
+    const int cb = gCamPosBase.load(std::memory_order_relaxed);
     if (co < 0) {
         std::snprintf(line5, sizeof(line5), "camoff: not found");
     } else {
-        std::snprintf(line5, sizeof(line5), "camoff: 0x%x", co);
+        std::snprintf(line5, sizeof(line5), "camoff: %s+0x%x",
+                      cb == 0 ? "LRP" : "LR", co);
     }
 
     pl::modmenu::DrawCommand cmds[5]{};
