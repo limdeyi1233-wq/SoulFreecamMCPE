@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace soul {
@@ -39,11 +40,102 @@ struct Input {
     float localX{};
     float localZ{};
     float vertical{};
+    bool sprint{};  // 疾跑（只放大摇杆那部分，上升/下降不变）
 };
 
 struct Settings {
     float speed{8.f};         // 格/秒
     float maxDistance{64.f};  // 离身体最远多少格
+    float sprintFactor{2.f};  // 疾跑时摇杆移动的倍数
+};
+
+// 速度的合法范围（/fc speed N 和菜单共用）
+constexpr float kMinSpeed = 1.f;
+constexpr float kMaxSpeed = 100.f;
+inline float clampSpeed(float v) { return v < kMinSpeed ? kMinSpeed : (v > kMaxSpeed ? kMaxSpeed : v); }
+
+// 疾跑锁存：往前推着摇杆时按下疾跑（上升沿）就开始，松开疾跑键也保持，
+// 直到不再往前推为止。游戏自己的「正在疾跑」状态（双击前进等）为真时也算。
+class SprintLatch {
+public:
+    // down = 疾跑键本帧按着；gameSprinting = 游戏的疾跑状态；forward = 是否在往前推
+    bool update(bool down, bool gameSprinting, bool forward) {
+        if (!forward) {
+            mOn = false;
+        } else if ((down && !mPrevDown) || gameSprinting) {
+            mOn = true;
+        }
+        mPrevDown = down;
+        return mOn;
+    }
+    void reset() { *this = SprintLatch{}; }
+    [[nodiscard]] bool on() const { return mOn; }
+
+private:
+    bool mOn{};
+    bool mPrevDown{};
+};
+
+// /fc 聊天指令。"fc" → 开关；"fc speed 20" → 改速度；其余都不是我们的
+struct FcCommand {
+    enum Kind { None, Toggle, Speed, BadSpeed } kind{None};
+    float value{};
+};
+inline FcCommand parseFcCommand(const char *s, std::size_t n) {
+    auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+    std::size_t a = 0, b = n;
+    while (a < b && (s[a] == ' ' || s[a] == '/')) ++a;
+    while (b > a && s[b - 1] == ' ') --b;
+    if (b - a < 2 || lower(s[a]) != 'f' || lower(s[a + 1]) != 'c') return {};
+    a += 2;
+    if (a == b) return {FcCommand::Toggle, 0.f};
+    if (s[a] != ' ') return {};  // 比如 /fcx
+    while (a < b && s[a] == ' ') ++a;
+    const char *kw = "speed";
+    std::size_t k = 0;
+    while (kw[k] && a + k < b && lower(s[a + k]) == kw[k]) ++k;
+    if (kw[k] != '\0') return {FcCommand::BadSpeed, 0.f};
+    a += k;
+    while (a < b && s[a] == ' ') ++a;
+    if (a == b) return {FcCommand::BadSpeed, 0.f};
+    float v = 0.f, frac = 0.f;
+    bool dot = false, digits = false;
+    for (std::size_t i = a; i < b; ++i) {
+        const char c = s[i];
+        if (c >= '0' && c <= '9') {
+            digits = true;
+            if (dot) {
+                frac *= 0.1f;
+                v += static_cast<float>(c - '0') * frac;
+            } else {
+                v = v * 10.f + static_cast<float>(c - '0');
+            }
+        } else if (c == '.' && !dot) {
+            dot = true;
+            frac = 1.f;
+        } else {
+            return {FcCommand::BadSpeed, 0.f};
+        }
+    }
+    if (!digits || v <= 0.f) return {FcCommand::BadSpeed, 0.f};
+    return {FcCommand::Speed, clampSpeed(v)};
+}
+
+// 「离开方块后再保持一会儿」的计时：in = 本帧条件是否成立，返回是否仍算成立
+class HoldTimer {
+public:
+    bool update(bool in, float dt, float hold) {
+        if (in) {
+            mLeft = hold;
+            return true;
+        }
+        if (mLeft > 0.f) mLeft -= dt;
+        return mLeft > 0.f;
+    }
+    void reset() { mLeft = 0.f; }
+
+private:
+    float mLeft{};
 };
 
 inline bool plausibleWorldPos(Vec3 v) {
@@ -141,11 +233,17 @@ public:
     // 每帧调用：按输入移动灵魂，返回要写进相机的坐标
     Vec3 step(const Quat &look, const Input &in, float dt, const Settings &s) {
         if (!mActive || mReturning) return mPos;
-        Vec3 dir = rotate(look, {in.localX, 0.f, in.localZ});
+        const Vec3 joy = rotate(look, {in.localX, 0.f, in.localZ});
+        Vec3 dir = joy;
         dir.y += in.vertical;
         const float len = length(dir);
         // 摇杆推一半就半速；超过 1 的（斜推 + 上升）归一化
-        if (len > 1e-4f) mPos = mPos + dir * (s.speed * dt / (len > 1.f ? len : 1.f));
+        if (len > 1e-4f) {
+            const float scale = s.speed * dt / (len > 1.f ? len : 1.f);
+            // 疾跑：只把摇杆那部分放大，上升/下降速度不变
+            const float boost = in.sprint ? s.sprintFactor : 1.f;
+            mPos = mPos + joy * (scale * boost) + Vec3{0.f, in.vertical * scale, 0.f};
+        }
 
         // 拴在身体上：超出半径就拉回边界
         const Vec3 off = mPos - mAnchor;

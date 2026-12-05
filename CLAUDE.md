@@ -19,6 +19,7 @@ Minecraft 基岩版 Android 原生模组，通过 **LeviLauncher + preloader-and
 - v0.6.0 真机截图：iu 工作，游戏「位置」显示身体没动；body drift 诊断是错的（第 11 节）。
 - **v0.6.2 真机通过**：出窍前、飞行中、回来后游戏「位置」都是 -39,91,180，身体不动；飞回身体正常。
 - **v0.7.0 真机通过**：出窍 look:1、回来 look:2，视角和出窍前完全一致；身体位置不变（第 12 节）。
+- v0.8.0（待真机测试）：版本保护（build-id）、出窍时禁止交互、地下看洞穴、飞行时隐藏手/界面、第一人称看见身体、被打/死亡/换维度自动回魂、疾跑 ×2、`/fc speed N`（第 13 节）。思路参考 Lamium（Windows，GPL-3），只借鉴用了哪些游戏接口，代码和地址都是自己的。
 - 代码在分支 `rewrite/soul-freecam`（PR #2，未合并）。旧 PR #1（`fix/freecam-camera-hook`）作废，可关闭。
 - `main` 上是旧版（鞘翅/早期灵魂出窍），只作历史参考。
 
@@ -47,6 +48,13 @@ Minecraft 基岩版 Android 原生模组，通过 **LeviLauncher + preloader-and
 | 朝向源头 | CameraDirectLookComponent（0x14 字节，哈希 `0xCEB578F1`）`+0` 偏航 `+4` 俯仰 `+8` 增量；CameraDirectLookSystem `0x11e6f090` |
 | 写回时机 | 9 个写 CameraComponent 的相机系统 tick（各自 vtable 槽 6）之后再写一次 |
 | `/fc` | `LoopbackPacketSender` vtable `0x13b3b790` 槽 3 `send` `0xcc89f38`，拦 id `0x4d` CommandRequestPacket |
+| 版本保护 | build-id NOTE `0x14320098`；基址由 3 个 RTTI 接口反推且必须一致 |
+| 禁止交互 | GameMode vtable `0x13d23360` / SurvivalMode `0x13d23490` 槽 2,3,4,6,7,8,12–16（改 vtable 槽）；`GameMode+8` = 玩家 |
+| 剔除器 | LevelRendererPlayer vtable `0x13a56340` 槽 27 `0xb7b8ae4`；3 Manhattan → 5 NoneAsync；`+0x94a` 相机在方块里 |
+| 隐藏手/界面 | OptionRegistry 槽 97 `0xb0922bc`（0x1a6）/ 槽 96 `0xb092264`（0x1a5） |
+| 看见身体 | CameraPlayerVisibilitySystem tick `0x11e5be28`；标记哈希 `0x838d12e1`，放入 `0x88dae90` |
+| 被打/死亡 | LocalPlayer vtable `0x139f7a10` 槽 69 `0xaf68020`，事件 2/0x51/3；维度哈希 `0xaf993816` |
+| 疾跑 | MoveInput 原始位 8 = 按着疾跑，派生位 1 = 正在疾跑 |
 
 注意：对象里的 vptr 指向**地址点 = vtable 表头 + 0x10**，比较 vptr 时别用表头。
 

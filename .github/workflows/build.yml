@@ -91,12 +91,12 @@ jobs:
           mkdir -p "pack/$MOD_ID"
           cp manifest.json "pack/$MOD_ID/"
           cp build/libsoul_freecam.so "pack/$MOD_ID/"
-          cd pack && zip -r "../SoulFreecam-0.7.0-arm64-v8a.levipack" "$MOD_ID"
+          cd pack && zip -r "../SoulFreecam-0.8.0-arm64-v8a.levipack" "$MOD_ID"
 
       - uses: actions/upload-artifact@v4
         with:
           name: SoulFreecam-levipack
-          path: SoulFreecam-0.7.0-arm64-v8a.levipack
+          path: SoulFreecam-0.8.0-arm64-v8a.levipack
 
       # -------------------------------------------------------------
       # 手动触发且勾选 release 时：发布 Release，附上 .levipack。
@@ -125,7 +125,11 @@ jobs:
           - 摇杆移动，跳跃上升，潜行下降，滑屏转视角
           - 出窍时身体留在原地不动
           - 回到身体时平滑飞回，并恢复出窍前的朝向
-          - 模组菜单里可调飞行速度、最远距离，可关诊断文字
+          - 出窍时不会误挖、误放、误打；第一人称也能看到身体；手默认隐藏
+          - 钻进地下能看到洞穴；往前推时按疾跑速度翻倍；\`/fc speed 数字\` 改速度
+          - 身体被打、死亡、换维度时自动回魂
+          - 模组菜单里可调飞行速度、最远距离，各项功能可单独开关
+          - 游戏版本不是 1.26.20 时模组自动不启用（不会乱改内存）
 
           只适用于 1.26.20。其他版本没有测试过，可能用不了，甚至可能导致游戏出错，请不要在其他版本上装。
           NOTES

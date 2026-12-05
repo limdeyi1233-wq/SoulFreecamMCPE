@@ -32,8 +32,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <span>
 #include <string>
@@ -43,6 +45,7 @@
 #include <pl/Mod.hpp>
 #include <pl/ModMenu.hpp>
 #include <pl/memory/Hook.hpp>
+#include <pl/memory/Patch.hpp>
 #include <pl/memory/Signature.hpp>
 #include <pl/memory/Vtable.hpp>
 
@@ -72,7 +75,7 @@ constexpr std::size_t kCameraPos = 0x38;  // CameraFlyMoveSystem 确认
 constexpr std::size_t kCameraRot = 0x28;  // 已确认
 
 constexpr const char *kModuleId = "soul_freecam";
-constexpr const char *kVersion = "0.7.0";
+constexpr const char *kVersion = "0.8.0";
 // ---- 移动输入（逆向接口）----
 constexpr std::string_view kClientInstanceRtti = "14ClientInstance";
 constexpr std::size_t kClientUpdateSlot = 24;
@@ -96,7 +99,14 @@ constexpr std::uint16_t kDerivedMoveBits = 0x3c;
 constexpr std::size_t kMoveInputRaw = 0x04;
 constexpr unsigned kBitUp = 0x11;
 constexpr unsigned kBitDown = 0x12;
-constexpr std::uint32_t kRawMoveBits = (1u << kBitJump) | (1u << kBitSneak) | (1u << kBitUp) | (1u << kBitDown);
+// v0.8.0 疾跑：玩家输入打包函数 0x9c0e6c0 把原始位逐个转成公开协议的 PlayerAuthInput 标志：
+//   原始位 0x11→Ascend(0)、0x12→Descend(1)、7→JumpDown(3)、8→SprintDown(4)、0→SneakDown(9)，
+//   派生位 1→Sprinting(20)、2→WantUp(16)、3→WantDown(17)（0x9c0e6d8..0x9c0e994）。
+//   所以原始位 8 = 按着疾跑，派生位 1 = 正在疾跑。原始位 8 也是每 tick 整段拷入的，清了不影响状态。
+constexpr unsigned kBitSprintDown = 8;
+constexpr unsigned kDerivedSprinting = 1;
+constexpr std::uint32_t kRawMoveBits =
+    (1u << kBitJump) | (1u << kBitSneak) | (1u << kBitUp) | (1u << kBitDown) | (1u << kBitSprintDown);
 // 唯一写移动向量 +0x24/+0x28 的系统（0x9c54674: stp s0, s1, [x19, #0x24]）。
 // 它的 tick（vtable 槽 6，0x9c50cd4）跑完立刻把输入取走并清零，后面所有身体移动系统读到的都是 0。
 constexpr std::string_view kInputUpdateRtti = "31ClientInputUpdateSystemInternal";
@@ -266,7 +276,12 @@ std::uintptr_t clientUpdateDetour(void *self, void *a, void *b, void *c) {
 }
 
 // 读一次移动输入，并把它从身体那边「吃掉」
+// sprintDown / gameSprinting：疾跑键是否按着、游戏自己的疾跑状态（给锁存用）
+bool gTakenSprintDown = false;
+bool gTakenGameSprinting = false;
 soul::Input takeMoveInput() {
+    gTakenSprintDown = false;
+    gTakenGameSprinting = false;
     soul::Input in{};
     void *client = gClient.load(std::memory_order_relaxed);
     if (!client || !gGetMoveInput) return in;
@@ -282,6 +297,8 @@ soul::Input takeMoveInput() {
     const std::uint16_t dv = *derived;
     if ((f & ((1u << kBitJump) | (1u << kBitUp))) || (dv & (1u << kDerivedJump))) in.vertical += 1.f;
     if ((f & ((1u << kBitSneak) | (1u << kBitDown))) || (dv & (1u << kDerivedSneak))) in.vertical -= 1.f;
+    gTakenSprintDown = (f & (1u << kBitSprintDown)) != 0;
+    gTakenGameSprinting = (dv & (1u << kDerivedSprinting)) != 0;
     move[0] = 0.f;
     move[1] = 0.f;
     // 原始摇杆也要清：打包给服务器端的输入里会带上它（0x9c0e9d8: ldur d0, [x19, #4]）
@@ -300,6 +317,8 @@ std::uintptr_t gInputUpdateTarget = 0;
 std::atomic<bool> gEatInput{false};  // 灵魂在外面（含飞回途中）时为 true
 std::mutex gCapturedMutex;
 soul::Input gCaptured{};
+bool gCapturedSprintDown = false;
+bool gCapturedGameSprinting = false;
 std::atomic<unsigned> gInputTicks{0};
 
 void inputUpdateDetour(void *a, void *b, void *c, void *d) {
@@ -308,20 +327,38 @@ void inputUpdateDetour(void *a, void *b, void *c, void *d) {
     const soul::Input in = takeMoveInput();
     std::lock_guard lock(gCapturedMutex);
     gCaptured = in;
+    gCapturedSprintDown = gTakenSprintDown;
+    gCapturedGameSprinting = gTakenGameSprinting;
     gInputTicks.fetch_add(1, std::memory_order_relaxed);
 }
 
+soul::SprintLatch gSprint;  // 游戏线程
+
 soul::Input soulInput() {
-    if (!gInputUpdateTarget) return takeMoveInput();  // hook 没装上：退回旧做法
-    takeMoveInput();  // 保险：这一帧如果又被写了也清掉（读到的值不用）
-    std::lock_guard lock(gCapturedMutex);
-    return gCaptured;
+    soul::Input in;
+    bool down = false, gameSprinting = false;
+    if (!gInputUpdateTarget) {  // hook 没装上：退回旧做法
+        in = takeMoveInput();
+        down = gTakenSprintDown;
+        gameSprinting = gTakenGameSprinting;
+    } else {
+        takeMoveInput();  // 保险：这一帧如果又被写了也清掉（读到的值不用）
+        std::lock_guard lock(gCapturedMutex);
+        in = gCaptured;
+        down = gCapturedSprintDown;
+        gameSprinting = gCapturedGameSprinting;
+    }
+    in.sprint = gSprint.update(down, gameSprinting, in.localZ < -0.1f);  // 往前推（前进 = localZ -1）
+    return in;
 }
 
 void setEatInput(bool on) {
     gEatInput.store(on, std::memory_order_relaxed);
+    gSprint.reset();
     std::lock_guard lock(gCapturedMutex);
     gCaptured = {};
+    gCapturedSprintDown = false;
+    gCapturedGameSprinting = false;
 }
 std::atomic<float> gSpeed{8.f};
 std::atomic<float> gMaxDist{64.f};
@@ -441,18 +478,362 @@ void restoreLook(const void *camera, const void *player, float frac) {
     }
 }
 
+// =====================================================================
+// v0.8.0 新功能。下面用到的地址全部只对 1.26.20（build-id 见 kBuildNote）成立，
+// 推导过程见 docs/静态分析补充.md 第 13 节。版本不对时一个 hook 都不装。
+// =====================================================================
+
+// ---- 版本保护 ----
+// libminecraftpe.so 1.26.20 的 NOTE 段（文件 VA 0x14320098，在只读 LOAD 段里，运行时有映射）：
+//   namesz=4 descsz=0x14 type=3(NT_GNU_BUILD_ID) "GNU\0" + build-id e96ddd68…66c51232
+constexpr std::uintptr_t kBuildNoteVa = 0x14320098;
+constexpr std::uint8_t kBuildNote[36] = {
+    0x04, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 'G',  'N',  'U',  0x00, 0xe9, 0x6d,
+    0xdd, 0x68, 0x54, 0x18, 0x14, 0x92, 0x3c, 0x35, 0x46, 0x0f, 0x8b, 0x99, 0xf2, 0x7a, 0x66, 0xc5, 0x12, 0x32};
+// 基址从三个互不相关的 RTTI 接口反推，三者必须一致（地址见 CLAUDE.md「关键地址」）
+struct VersionAnchor {
+    std::string_view rtti;
+    std::size_t slot;
+    std::uintptr_t va;
+};
+constexpr VersionAnchor kVersionAnchors[] = {
+    {"31ClientInputUpdateSystemInternal", 6, 0x9c50cd4},
+    {"20LoopbackPacketSender", 3, 0xcc89f38},
+    {"14ClientInstance", 24, 0x9b7b418},
+};
+std::uintptr_t gBase = 0;
+bool gVersionOk = false;
+const char *gVersionWhy = "not checked";
+
+bool checkGameVersion() {
+    std::uintptr_t base = 0;
+    for (const auto &a : kVersionAnchors) {
+        const std::uintptr_t fn = pl::memory::resolveVtableFunction(a.rtti, a.slot, kLib);
+        if (!fn) {
+            gVersionWhy = "rtti not found";
+            return false;
+        }
+        const std::uintptr_t b = fn - a.va;
+        if (base && b != base) {
+            gVersionWhy = "layout differs";
+            return false;
+        }
+        base = b;
+    }
+    const auto note = pl::memory::readBytes(base + kBuildNoteVa, sizeof(kBuildNote));
+    if (note.size() != sizeof(kBuildNote) || std::memcmp(note.data(), kBuildNote, sizeof(kBuildNote)) != 0) {
+        gVersionWhy = "build-id differs";
+        return false;
+    }
+    gBase = base;
+    gVersionWhy = "1.26.20 ok";
+    return true;
+}
+std::uintptr_t at(std::uintptr_t va) { return gBase + va; }
+
+// ---- 游戏线程以外也要读的状态 ----
+std::atomic<bool> gOut{false};               // 灵魂在外面（含飞回途中）
+std::atomic<void *> gLocalPlayer{nullptr};   // UpdatePlayerFromCamera 的 x2（本地玩家 Actor*）
+std::atomic<bool> gSeeBody{true};
+std::atomic<bool> gHideHand{true};
+std::atomic<bool> gHideHud{false};
+std::atomic<bool> gXray{true};
+std::atomic<bool> gLeaveOnHit{true};
+
+// ---- 出窍时禁止交互：GameMode / SurvivalMode vtable ----
+// GameMode vtable 地址点 0x13d23360（RTTI 8GameMode，typeinfo 0x13d236f8），21 个槽；
+// SurvivalMode 0x13d23490（RTTI 12SurvivalMode，typeinfo 0x13d23730，父类 GameMode）。
+// SurvivalMode 改写的 2,3,6,7,12,13,14,15,16 全是同一个模式：试玩版过期就 return 0（不执行动作），
+// 也就是游戏自己认定的「玩家操作」入口（0x100a1dfc..0x100a20e0）。另外两个：
+//   槽 4 每次累加挖掘进度 +0x24（0x1009e708..0x1009e718），槽 5 把它清零 → 继续挖；
+//   槽 8 读写建造状态 +0x40/+0x48，槽 9 把它清零 → 继续放。
+// 槽 11 = 够得着的距离（按输入模式返回 5.7/5.6），18/19/20 = 空函数/返回 0（试玩版相关），不碰。
+// GameMode 构造函数 0x1009cf78：stp x8, x1, [x0] → +8 = 玩家。只拦本地玩家的。
+// 返回值都在 w0（SurvivalMode 返回 0 的写法就是 mov w0, wzr），返回 0 = 没成功。
+// 用改 vtable 槽而不是改函数开头：槽 16（0x1009d7cc）只有 12 字节，后面紧跟另一个函数入口。
+constexpr std::uintptr_t kGameModeVt = 0x13d23360;
+constexpr std::uintptr_t kSurvivalVt = 0x13d23490;
+constexpr std::size_t kGameModePlayer = 0x8;
+struct VtPatch {
+    std::uintptr_t vt;
+    std::size_t slot;
+    std::uintptr_t expect;  // 槽里原来的函数（用来核对）
+};
+constexpr VtPatch kGuardPatches[] = {
+    {kGameModeVt, 2, 0x1009db70},  {kGameModeVt, 3, 0x1009e104},  {kGameModeVt, 4, 0x1009e494},
+    {kGameModeVt, 6, 0x1009eec0},  {kGameModeVt, 7, 0x1009eed4},  {kGameModeVt, 8, 0x1009f440},
+    {kGameModeVt, 12, 0x100a0c94}, {kGameModeVt, 13, 0x100a11d0}, {kGameModeVt, 14, 0x1009fe48},
+    {kGameModeVt, 15, 0x1009d218}, {kGameModeVt, 16, 0x1009d7cc}, {kSurvivalVt, 2, 0x100a1e64},
+    {kSurvivalVt, 3, 0x100a1e44},  {kSurvivalVt, 4, 0x1009e494},  {kSurvivalVt, 6, 0x100a200c},
+    {kSurvivalVt, 7, 0x100a203c},  {kSurvivalVt, 8, 0x1009f440},  {kSurvivalVt, 12, 0x100a2060},
+    {kSurvivalVt, 13, 0x100a2094}, {kSurvivalVt, 14, 0x100a20b4}, {kSurvivalVt, 15, 0x100a1e24},
+    {kSurvivalVt, 16, 0x100a1dfc},
+};
+constexpr std::size_t kGuardCount = sizeof(kGuardPatches) / sizeof(kGuardPatches[0]);
+using GuardFn = std::uintptr_t (*)(void *, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
+                                   std::uintptr_t, std::uintptr_t, std::uintptr_t);
+GuardFn gGuardOrig[kGuardCount]{};
+bool gGuardPatched[kGuardCount]{};
+int gGuardCount = 0;
+std::atomic<unsigned> gGuardBlocked{0};
+
+bool blocksPlayer(void *gameMode) {
+    if (!gameMode || !gOut.load(std::memory_order_relaxed)) return false;
+    void *p = gLocalPlayer.load(std::memory_order_relaxed);
+    return p && rdp<void *>(gameMode, kGameModePlayer) == p;
+}
+
+template <std::size_t N>
+std::uintptr_t guardDetour(void *gm, std::uintptr_t a1, std::uintptr_t a2, std::uintptr_t a3, std::uintptr_t a4,
+                           std::uintptr_t a5, std::uintptr_t a6, std::uintptr_t a7) {
+    if (blocksPlayer(gm)) {
+        gGuardBlocked.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    return gGuardOrig[N](gm, a1, a2, a3, a4, a5, a6, a7);
+}
+template <std::size_t... I>
+constexpr std::array<void *, sizeof...(I)> makeGuardDetours(std::index_sequence<I...>) {
+    return {reinterpret_cast<void *>(&guardDetour<I>)...};
+}
+const auto kGuardDetours = makeGuardDetours(std::make_index_sequence<kGuardCount>{});
+
+std::string guardPatchName(std::size_t i) { return "soul_guard_" + std::to_string(i); }
+
+void installGuard() {
+    for (std::size_t i = 0; i < kGuardCount; ++i) {
+        const auto &p = kGuardPatches[i];
+        const std::uintptr_t slotAddr = at(p.vt) + p.slot * 8;
+        const auto cur = pl::memory::readBytes(slotAddr, 8);
+        if (cur.size() != 8) continue;
+        std::uintptr_t fn = 0;
+        std::memcpy(&fn, cur.data(), 8);
+        if (fn != at(p.expect)) continue;  // 不是预期的函数就不动
+        gGuardOrig[i] = reinterpret_cast<GuardFn>(fn);
+        const auto detour = reinterpret_cast<std::uintptr_t>(kGuardDetours[i]);
+        std::uint8_t bytes[8];
+        std::memcpy(bytes, &detour, 8);
+        if (pl::memory::writeBytes(slotAddr, std::span<const std::uint8_t>(bytes, 8), guardPatchName(i))) {
+            gGuardPatched[i] = true;
+            ++gGuardCount;
+        }
+    }
+}
+void removeGuard() {
+    for (std::size_t i = 0; i < kGuardCount; ++i) {
+        if (gGuardPatched[i]) pl::memory::revertPatch(guardPatchName(i));
+        gGuardPatched[i] = false;
+    }
+    gGuardCount = 0;
+}
+
+// ---- 地下看洞穴：LevelRendererPlayer::updateLevelCullerType（vtable 0x13a56340 槽 27 = 0xb7b8ae4）----
+// 0xb7b8ae4 → 0xb7b8bb8：type 和 +0x990（上次的类型）相同就不动，否则 0xb7b8d54 按 type 新建剔除器：
+//   0 LevelCullerNone、1 DistanceFieldPerspective、2 DistanceFieldOrthographic、
+//   3 LevelCullerManhattan（连通性剔除）、4 Shadow、5 LevelCullerNoneAsync（不做遮挡剔除）
+//   （各分支 shared_ptr 控制块的 RTTI 名）。
+// 平时请求 3：相机在实心方块里时，连通性剔除把周围都剔掉，看不到洞穴。
+// 换成 5 = 不剔除，和旁观者一样能看到。只在灵魂在方块里（及离开后 3 秒）这么做，省性能。
+// 「相机在实心方块里」直接用游戏自己算的 +0x94a（0xb7b2c24..0xb7b2cac：
+//  拿渲染相机位置 +0x614 和近平面几个角逐个查方块，任一实心就置 1）。
+constexpr std::uintptr_t kUpdateCullerVa = 0xb7b8ae4;
+constexpr std::size_t kLrpCameraInWall = 0x94a;
+constexpr std::uint32_t kCullerManhattan = 3;
+constexpr std::uint32_t kCullerNoneAsync = 5;
+constexpr float kXrayHoldSeconds = 3.f;
+using UpdateCullerFn = void (*)(void *, std::uint32_t);
+UpdateCullerFn gOrigUpdateCuller = nullptr;
+std::uintptr_t gUpdateCullerTarget = 0;
+soul::HoldTimer gXrayHold;
+std::chrono::steady_clock::time_point gXrayLast{};
+std::atomic<int> gXrayState{0};  // HUD：0 没换，1 换成了 5
+
+void updateCullerDetour(void *lrp, std::uint32_t type) {
+    std::uint32_t t = type & 0xff;
+    bool swapped = false;
+    if (lrp && gOut.load(std::memory_order_relaxed) && gXray.load(std::memory_order_relaxed)) {
+        const auto now = std::chrono::steady_clock::now();
+        float dt = std::chrono::duration<float>(now - gXrayLast).count();
+        if (dt > 1.f || dt < 0.f) dt = 1.f;
+        gXrayLast = now;
+        const bool inWall = (rdp<std::uint8_t>(lrp, kLrpCameraInWall) & 1) != 0;
+        if (gXrayHold.update(inWall, dt, kXrayHoldSeconds) && t == kCullerManhattan) {
+            t = kCullerNoneAsync;
+            swapped = true;
+        }
+    } else {
+        gXrayHold.reset();
+    }
+    gXrayState.store(swapped ? 1 : 0, std::memory_order_relaxed);
+    if (gOrigUpdateCuller) gOrigUpdateCuller(lrp, t);
+}
+
+// ---- 飞行时隐藏手 / 整个界面：OptionRegistry（vtable 0x13a064b8）----
+// 选项注册 0xb0a47b8：「gfx_hidehud」id 0x1a5；0xb0a4894：「gfx_hidehand」id 0x1a6（BoolOption 构造 0xcf97f34）。
+//   槽 96 = 0xb092264：取选项 0x1a5 → 读布尔（0xcf93620）为真返回 1，否则再看选项 0x11a → 「隐藏界面」
+//   槽 97 = 0xb0922bc：取选项 0x1a6 → 读布尔 → 「隐藏手」
+// 出窍时让它们返回 1，由游戏自己隐藏，不改玩家的设置。
+constexpr std::uintptr_t kGetHideHudVa = 0xb092264;
+constexpr std::uintptr_t kGetHideHandVa = 0xb0922bc;
+using BoolGetFn = bool (*)(void *);
+BoolGetFn gOrigHideHud = nullptr;
+BoolGetFn gOrigHideHand = nullptr;
+std::uintptr_t gHideHudTarget = 0;
+std::uintptr_t gHideHandTarget = 0;
+
+bool hideHudDetour(void *self) {
+    if (gOut.load(std::memory_order_relaxed) && gHideHud.load(std::memory_order_relaxed)) return true;
+    return gOrigHideHud ? gOrigHideHud(self) : false;
+}
+bool hideHandDetour(void *self) {
+    if (gOut.load(std::memory_order_relaxed) && gHideHand.load(std::memory_order_relaxed)) return true;
+    return gOrigHideHand ? gOrigHideHand(self) : false;
+}
+
+// ---- 第一人称也能看到身体：CameraRenderPlayerModelComponent ----
+// CameraPlayerVisibilitySystem（RTTI 适配器 vtable 0x13ed5800，槽 6 tick = 0x11e5be28）每 tick
+// 遍历 CameraBlendStateComponent（哈希 0x7935f153）的实体，按混合到的相机有没有
+// CameraRenderPlayerModelComponent（哈希 0x838d12e1，空类型标记）给它加上/去掉这个标记（0x11e5b328）：
+//   加：0x11e5b46c bl 0xe8320a4 → b 0x88dae90（entt 稀疏集合放入实体，参数 storage, &entity, 0, 0）
+//   去：storage vtable 槽 2（0x11e5b4dc）
+// 两个哈希都按 entt 类型名 FNV-1a 核对过（MinecraftCamera::CameraBlendStateComponent /
+// MinecraftCamera::CameraRenderPlayerModelComponent）。
+// 做法：这个系统跑完后，灵魂在外面时给所有渲染相机实体补上标记（游戏第三人称时就是这样）；
+// 回魂后下一 tick 游戏会自己去掉。
+constexpr std::uintptr_t kVisibilityTickVa = 0x11e5be28;
+constexpr std::uintptr_t kSparsePushVa = 0x88dae90;
+constexpr std::uint32_t kHashBlendState = 0x7935F153u;
+constexpr std::uint32_t kHashRenderPlayerModel = 0x838D12E1u;
+using SparsePushFn = void *(*)(void *storage, const std::uint32_t *entity, std::uint32_t forceBack,
+                               const void *value);
+TickFn gOrigVisibility = nullptr;
+std::uintptr_t gVisibilityTarget = 0;
+std::atomic<int> gBodyTagged{0};  // HUD：本 tick 有几个渲染相机带着标记
+
+// 实体在不在这个 storage 里（同 0x11e5b418..0x11e5b454 的判断）
+bool storageContains(const char *storage, std::uint32_t entity) {
+    const auto sb = rdp<std::uintptr_t>(storage, 0x08);
+    const auto se = rdp<std::uintptr_t>(storage, 0x10);
+    const std::uint32_t pageIdx = (entity >> 11) & 0x7f;
+    if (pageIdx >= (se - sb) / 8) return false;
+    const auto *sparse = *reinterpret_cast<const std::uint32_t *const *>(sb + pageIdx * 8);
+    if (!sparse) return false;
+    return (sparse[entity & 0x7ff] ^ (entity & 0xfffc0000u)) < 0x3ffffu;
+}
+
+void tagBodyVisible() {
+    void *player = gLocalPlayer.load(std::memory_order_relaxed);
+    if (!player) return;
+    const char *reg = rdp<const char *>(player, 0x10);
+    if (!reg) return;
+    const char *blend = findStorage(reg, kHashBlendState);
+    char *tag = const_cast<char *>(findStorage(reg, kHashRenderPlayerModel));
+    if (!blend || !tag) return;
+    const auto *packed = rdp<const std::uint32_t *>(blend, 0x20);
+    const auto packedEnd = rdp<std::uintptr_t>(blend, 0x28);
+    if (!packed) return;
+    const std::size_t count = (packedEnd - reinterpret_cast<std::uintptr_t>(packed)) / 4;
+    const auto push = reinterpret_cast<SparsePushFn>(at(kSparsePushVa));
+    int tagged = 0;
+    for (std::size_t i = 0; i < count && i < 64; ++i) {
+        const std::uint32_t e = packed[i];
+        if (e >= 0xfffc0000u) continue;  // 墓碑（0x11e5bec8: cmn w10, #0x40, lsl #12）
+        if (!storageContains(tag, e)) push(tag, &e, 0, nullptr);
+        if (storageContains(tag, e)) ++tagged;
+    }
+    gBodyTagged.store(tagged, std::memory_order_relaxed);
+}
+
+void visibilityDetour(void *a, void *b, void *c, void *d) {
+    if (gOrigVisibility) gOrigVisibility(a, b, c, d);
+    if (gOut.load(std::memory_order_relaxed) && gSeeBody.load(std::memory_order_relaxed)) {
+        tagBodyVisible();
+    } else {
+        gBodyTagged.store(0, std::memory_order_relaxed);
+    }
+}
+
+// ---- 自动回魂：被打 / 死亡（LocalPlayer::handleEntityEvent）----
+// LocalPlayer vtable 0x139f7a10（RTTI 11LocalPlayer）槽 69 = 0xaf68020，参数 (ActorEvent 事件 uint8, int 数据)：
+//   Actor/Mob/Player/LocalPlayer 每层都改写这个槽，开头都是 and w8, w1, #0xff 再按事件分支。
+//   LocalPlayer 里事件 2 和 0x51 走同一段代码（0xaf681e0: cmp w8,#0x51 → 0xaf681e8）：
+//   2 = Hurt，0x51 = 受伤但没扣血（公开协议枚举 ActorEvent，2 = Hurt）。
+//   Mob 层处理事件 3 时查 ActorHeadInWaterFlagComponent（哈希 0x89718a63，FNV-1a 核对）——死在水里冒泡；
+//   协议枚举 3 = Death。
+// 换维度：每帧读身体实体的 DimensionTypeComponent（哈希 0xaf993816，每个 4 字节 = 维度编号，
+//   0x9b8928c 处内联查找后 cmp w8,#1 判断下界）。Actor+0x10 = 注册表、+0x18 = 实体 ID
+//   （Mob 事件 3 分支 0xfa87de8: ldr x10,[x19,#0x10] / ldr w9,[x19,#0x18]）。
+constexpr std::uintptr_t kEntityEventVa = 0xaf68020;
+constexpr std::uint32_t kEventHurt = 2;
+constexpr std::uint32_t kEventDeath = 3;
+constexpr std::uint32_t kEventHurtNoDamage = 0x51;
+constexpr std::uint32_t kHashDimensionType = 0xAF993816u;
+constexpr std::size_t kActorEntityId = 0x18;
+using EntityEventFn = void (*)(void *, std::uint32_t, std::int32_t);
+EntityEventFn gOrigEntityEvent = nullptr;
+std::uintptr_t gEntityEventTarget = 0;
+enum ForceReason : int { kForceNone = 0, kForceHit = 1, kForceDeath = 2, kForceDimension = 3, kForcePlayer = 4 };
+std::atomic<int> gForceReturn{kForceNone};
+
+void entityEventDetour(void *self, std::uint32_t event, std::int32_t data) {
+    if (self && gOut.load(std::memory_order_relaxed) && self == gLocalPlayer.load(std::memory_order_relaxed)) {
+        const std::uint32_t ev = event & 0xff;
+        if (ev == kEventDeath) {
+            gForceReturn.store(kForceDeath, std::memory_order_relaxed);
+        } else if ((ev == kEventHurt || ev == kEventHurtNoDamage) && gLeaveOnHit.load(std::memory_order_relaxed)) {
+            gForceReturn.store(kForceHit, std::memory_order_relaxed);
+        }
+    }
+    if (gOrigEntityEvent) gOrigEntityEvent(self, event, data);
+}
+
+// 身体所在维度；读不到返回 -1
+int bodyDimension(const void *player) {
+    if (!player) return -1;
+    const char *reg = rdp<const char *>(player, 0x10);
+    if (!reg) return -1;
+    const char *store = findStorage(reg, kHashDimensionType);
+    if (!store) return -1;
+    const auto *dim = reinterpret_cast<const std::int32_t *>(
+        componentOf(store, rdp<std::uint32_t>(player, kActorEntityId), sizeof(std::int32_t)));
+    return dim ? *dim : -1;
+}
+
+// 装一个内联 hook（地址 = 基址 + VA），成功返回目标地址
+template <class Fn>
+std::uintptr_t hookAt(std::uintptr_t va, void *detour, Fn *orig) {
+    const std::uintptr_t t = at(va);
+    if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(t), reinterpret_cast<pl::memory::FuncPtr>(detour),
+                         reinterpret_cast<pl::memory::FuncPtr *>(orig)) != 0) {
+        return 0;
+    }
+    return t;
+}
+void unhookAt(std::uintptr_t &target, void *detour) {
+    if (!target) return;
+    pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(target), reinterpret_cast<pl::memory::FuncPtr>(detour));
+    target = 0;
+}
+
 // ---- 只在游戏线程用 ----
 soul::Soul gSoul;
+int gStartDim = -1;  // 出窍时身体所在维度（-1 = 读不到，不检查）
 soul::PosValidator gValidator;
 std::chrono::steady_clock::time_point gLast{};
 unsigned gCalls = 0;
 soul::Vec3 gLastCam{};
+std::mutex gNoticeMutex;  // /fc speed 可能不在游戏线程
 std::string gNotice;
 std::chrono::steady_clock::time_point gNoticeUntil{};
 
 void notice(std::string text) {
+    std::lock_guard lock(gNoticeMutex);
     gNotice = std::move(text);
     gNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+}
+std::string currentNotice() {
+    std::lock_guard lock(gNoticeMutex);
+    return std::chrono::steady_clock::now() < gNoticeUntil ? gNotice : std::string{};
 }
 
 void drawHud() {
@@ -460,12 +841,19 @@ void drawHud() {
         pl::modmenu::submitDrawCommands(kModuleId, {});
         return;
     }
-    char l0[160], l1[192], l2[192], l3[128];
+    char l0[160], l1[192], l2[192], l3[128], l4[192];
     // 第一行放最重要的：版本、状态、截输入次数、离身体多远（方便截图/口述）
-    std::snprintf(l0, sizeof l0, "SoulFreecam v%s  %s  iu:%d/%u  dist:%.1f  look:%d", kVersion,
+    std::snprintf(l0, sizeof l0, "SoulFreecam v%s  %s  iu:%d/%u  dist:%.1f  look:%d  spd:%.0f%s", kVersion,
                   gSoul.returning() ? "RETURN" : gSoul.active() ? "OUT" : "off", gInputUpdateTarget ? 1 : 0,
                   gInputTicks.load(std::memory_order_relaxed), gSoul.active() ? gSoul.distance() : 0.f,
-                  gLookState);
+                  gLookState, gSpeed.load(std::memory_order_relaxed), gLastInput.sprint ? " SPRINT" : "");
+    // 第五行：v0.8.0 新功能的诊断（装上了几个 / 现在的状态）
+    std::snprintf(l4, sizeof l4, "ver:%s  guard:%d/%d blk:%u  xray:%d/%d  hide:%d%d  body:%d/%d  ev:%d dim:%d",
+                  gVersionWhy, gGuardCount, static_cast<int>(kGuardCount),
+                  gGuardBlocked.load(std::memory_order_relaxed), gUpdateCullerTarget ? 1 : 0,
+                  gXrayState.load(std::memory_order_relaxed), gHideHandTarget ? 1 : 0, gHideHudTarget ? 1 : 0,
+                  gVisibilityTarget ? 1 : 0, gBodyTagged.load(std::memory_order_relaxed),
+                  gEntityEventTarget ? 1 : 0, gStartDim);
     std::snprintf(l1, sizeof l1,
                   "SOUL %s  via:%s  fc:%d  w:%d/%d  ci:%d mi:%d iu:%d/%u  check:%d/%d  in:%.1f %.1f %.1f  calls:%u",
                   gSoul.active() ? "ON" : "off", gTargetSource, gSendTarget ? 1 : 0,
@@ -477,27 +865,39 @@ void drawHud() {
     const soul::Vec3 p = gSoul.active() ? gSoul.position() : gLastCam;
     const soul::Vec3 b = gSoul.anchor();
     std::snprintf(l2, sizeof l2, "cam %.1f %.1f %.1f  body(start) %.1f %.1f %.1f", p.x, p.y, p.z, b.x, b.y, b.z);
-    const bool showNotice = std::chrono::steady_clock::now() < gNoticeUntil;
-    std::snprintf(l3, sizeof l3, "%s", showNotice ? gNotice.c_str() : "");
+    std::snprintf(l3, sizeof l3, "%s", currentNotice().c_str());
 
-    pl::modmenu::DrawCommand cmds[4]{};
-    const char *texts[4] = {l0, l1, l2, l3};
-    for (int i = 0; i < 4; ++i) {
+    pl::modmenu::DrawCommand cmds[5]{};
+    const char *texts[5] = {l0, l1, l2, l4, l3};
+    for (int i = 0; i < 5; ++i) {
         cmds[i].type = pl::modmenu::DrawCommandType::Text;
         cmds[i].x = 24.f;
         cmds[i].y = 240.f + 22.f * static_cast<float>(i);  // 放在游戏「位置」框下面，别被挡住
         cmds[i].size = i == 0 ? 18.f : 14.f;
-        cmds[i].color = i == 3 ? 0xFFFFD040u : (gSoul.active() ? 0xFF80E0FFu : 0xFFFFFFFFu);
+        cmds[i].color = i == 4 ? 0xFFFFD040u : (gSoul.active() ? 0xFF80E0FFu : 0xFFFFFFFFu);
         cmds[i].text = texts[i];
     }
-    pl::modmenu::submitDrawCommands(kModuleId, std::span<const pl::modmenu::DrawCommand>(cmds, 4));
+    pl::modmenu::submitDrawCommands(kModuleId, std::span<const pl::modmenu::DrawCommand>(cmds, 5));
+}
+
+// 立即回到身体（不飞回）：异常情况（被打、死亡、换维度、换了玩家）和关掉「飞回去」时用
+void endSoulNow(void *camera, void *player, const char *msg) {
+    gSoul.stop();
+    gSoulOn = false;
+    gActiveCam = nullptr;
+    setEatInput(false);
+    gWant.store(false, std::memory_order_relaxed);
+    gOut.store(false, std::memory_order_relaxed);
+    gForceReturn.store(kForceNone, std::memory_order_relaxed);
+    restoreLook(camera, player, 1.f);
+    notice(msg);
 }
 
 void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
     ++gCalls;
     const auto now = std::chrono::steady_clock::now();
     float dt = std::chrono::duration<float>(now - gLast).count();
-    // 超过 1 秒没被调用 = 换世界 / 退出过，安全起见全部复位
+    // 超过 1 秒没被调用 = 换世界 / 退出过 / 加载画面，安全起见全部复位
     if (gLast.time_since_epoch().count() == 0 || dt > 1.f) {
         if (gSoul.active()) {
             gSoul.stop();
@@ -506,6 +906,8 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
         setEatInput(false);
         gSoulOn = false;
         gActiveCam = nullptr;
+        gOut.store(false, std::memory_order_relaxed);
+        gForceReturn.store(kForceNone, std::memory_order_relaxed);
         gValidator.reset();
         dt = 0.f;
     }
@@ -521,6 +923,26 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
     const auto *rot = reinterpret_cast<const soul::Quat *>(static_cast<char *>(camera) + kCameraRot);
     const bool want = gWant.load(std::memory_order_relaxed);
 
+    // 出窍中遇到异常：立刻回到身体
+    if (gSoul.active()) {
+        int reason = gForceReturn.exchange(kForceNone, std::memory_order_relaxed);
+        void *const last = gLocalPlayer.load(std::memory_order_relaxed);
+        if (reason == kForceNone && player && last && player != last) reason = kForcePlayer;
+        if (reason == kForceNone && gStartDim >= 0) {
+            const int dim = bodyDimension(player);
+            if (dim >= 0 && dim != gStartDim) reason = kForceDimension;
+        }
+        if (reason != kForceNone) {
+            static const char *const kWhy[] = {"", "soul: body was hit, back to body", "soul: body died, back to body",
+                                               "soul: dimension changed, back to body", "soul: player changed, back to body"};
+            endSoulNow(camera, player, kWhy[reason]);
+            if (player) gLocalPlayer.store(player, std::memory_order_relaxed);
+            if (gCalls % 6 == 0) drawHud();
+            return;  // 朝向下一帧才按写回的角度重算，这一帧别让身体转
+        }
+    }
+    if (player) gLocalPlayer.store(player, std::memory_order_relaxed);
+
     if (!gSoul.active()) {
         gLastCam = *pos;
         gValidator.feed(camera, *pos);
@@ -529,11 +951,14 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
                 gSoul.start(*pos);
                 saveLook(camera, player);
                 setEatInput(true);
+                gStartDim = bodyDimension(player);
+                gForceReturn.store(kForceNone, std::memory_order_relaxed);
+                gOut.store(true, std::memory_order_relaxed);
                 notice("soul: out of body");
             } else {
                 gWant.store(false, std::memory_order_relaxed);
-                notice("soul: camera not verified yet, wait a moment");
-                gNotice += gTargetSource == std::string_view("none") ? " (no hook)" : "";
+                notice(gTargetSource == std::string_view("none") ? "soul: camera not verified yet, wait a moment (no hook)"
+                                                                 : "soul: camera not verified yet, wait a moment");
             }
         }
     } else if (!want && !gSoul.returning()) {
@@ -541,12 +966,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
             gSoul.beginReturn();
             notice("soul: returning to body");
         } else {
-            gSoul.stop();
-            gSoulOn = false;
-            gActiveCam = nullptr;
-            setEatInput(false);
-            restoreLook(camera, player, 1.f);
-            notice("soul: back to body");
+            endSoulNow(camera, player, "soul: back to body");
             if (gCalls % 6 == 0) drawHud();
             return;  // 朝向下一帧才按写回的角度重算，这一帧别让身体转
         }
@@ -569,8 +989,9 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
             // 视角和位置一起转回去（同样的指数趋近速率）
             if (!arrived) restoreLook(camera, player, 1.f - std::exp(-soul::ReturnSettings{}.rate * dt));
         } else {
-            const soul::Settings st{gSpeed.load(std::memory_order_relaxed),
-                                    gMaxDist.load(std::memory_order_relaxed)};
+            soul::Settings st;
+            st.speed = gSpeed.load(std::memory_order_relaxed);
+            st.maxDistance = gMaxDist.load(std::memory_order_relaxed);
             *pos = gSoul.step(*rot, in, dt, st);
         }
         if (!arrived) {
@@ -585,12 +1006,14 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
         gSoulOn = false;
         gActiveCam = nullptr;
         setEatInput(false);
+        gOut.store(false, std::memory_order_relaxed);
         restoreLook(camera, player, 1.f);
         notice("soul: back to body");
         if (gCalls % 6 == 0) drawHud();
         return;
     }
 
+    gLastInput = {};
     if (gCalls % 6 == 0) drawHud();
     if (gOrig) gOrig(camera, a1, player);
 }
@@ -616,19 +1039,16 @@ bool readStdString(const char *base, std::string &out) {
     return out.find('\0') == std::string::npos;
 }
 
-bool isFcCommand(void *packet) {
+// 包里第一个像 /fc 指令的字符串（不是 /fc 的返回 None）
+soul::FcCommand parseFcPacket(void *packet) {
     const char *p = static_cast<const char *>(packet);
     std::string text;
     for (std::size_t off = 0x28; off <= 0x80; off += 8) {
         if (!readStdString(p + off, text)) continue;
-        // 去掉首尾空白和开头的 /
-        std::size_t a = 0, b = text.size();
-        while (a < b && (text[a] == ' ' || text[a] == '/')) ++a;
-        while (b > a && text[b - 1] == ' ') --b;
-        const std::string_view cmd(text.data() + a, b - a);
-        if (cmd == "fc" || cmd == "FC" || cmd == "Fc") return true;
+        const soul::FcCommand c = soul::parseFcCommand(text.data(), text.size());
+        if (c.kind != soul::FcCommand::None) return c;
     }
-    return false;
+    return {};
 }
 
 void sendDetour(void *self, void *packet) {
@@ -636,9 +1056,25 @@ void sendDetour(void *self, void *packet) {
         using GetIdFn = int (*)(void *);
         auto **vt = *reinterpret_cast<void ***>(packet);
         const int id = reinterpret_cast<GetIdFn>(vt[2])(packet);  // Packet::getId 在槽 2
-        if (id == kCommandRequestPacketId && isFcCommand(packet)) {
-            gWant.store(!gWant.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            return;  // 吞掉，不发给服务器（否则会提示「未知命令」）
+        if (id == kCommandRequestPacketId) {
+            const soul::FcCommand c = parseFcPacket(packet);
+            switch (c.kind) {
+            case soul::FcCommand::Toggle:
+                gWant.store(!gWant.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                return;  // 吞掉，不发给服务器（否则会提示「未知命令」）
+            case soul::FcCommand::Speed: {
+                gSpeed.store(c.value, std::memory_order_relaxed);
+                char buf[64];
+                std::snprintf(buf, sizeof buf, "soul: speed %.1f", c.value);
+                notice(buf);
+                return;
+            }
+            case soul::FcCommand::BadSpeed:
+                notice("soul: usage /fc  or  /fc speed 1-100");
+                return;
+            case soul::FcCommand::None:
+                break;
+            }
         }
     }
     if (gOrigSend) gOrigSend(self, packet);
@@ -648,7 +1084,7 @@ void onConfig(std::string_view, std::string_view key, std::string_view value) {
     const std::string v(value);
     if (key == "speed") {
         const float f = std::strtof(v.c_str(), nullptr);
-        if (f > 0.f) gSpeed.store(f, std::memory_order_relaxed);
+        if (f > 0.f) gSpeed.store(soul::clampSpeed(f), std::memory_order_relaxed);
     } else if (key == "maxDistance") {
         const float f = std::strtof(v.c_str(), nullptr);
         if (f > 0.f) gMaxDist.store(f, std::memory_order_relaxed);
@@ -658,6 +1094,16 @@ void onConfig(std::string_view, std::string_view key, std::string_view value) {
         gFlyBack.store(v == "true" || v == "1", std::memory_order_relaxed);
     } else if (key == "showHud") {
         gShowHud.store(v == "true" || v == "1", std::memory_order_relaxed);
+    } else if (key == "seeBody") {
+        gSeeBody.store(v == "true" || v == "1", std::memory_order_relaxed);
+    } else if (key == "hideHand") {
+        gHideHand.store(v == "true" || v == "1", std::memory_order_relaxed);
+    } else if (key == "hideHud") {
+        gHideHud.store(v == "true" || v == "1", std::memory_order_relaxed);
+    } else if (key == "xray") {
+        gXray.store(v == "true" || v == "1", std::memory_order_relaxed);
+    } else if (key == "leaveOnHit") {
+        gLeaveOnHit.store(v == "true" || v == "1", std::memory_order_relaxed);
     }
 }
 
@@ -674,6 +1120,13 @@ public:
 
     bool load() {
         auto &log = self().getLogger();
+        // 版本保护：不是 1.26.20 就一个 hook 都不装（地址全是按这一版逆向的）
+        gVersionOk = checkGameVersion();
+        log.info("game version check: {} (base {:#x})", gVersionWhy, static_cast<unsigned long long>(gBase));
+        if (!gVersionOk) {
+            log.error("unsupported libminecraftpe.so (only 1.26.20 arm64), SoulFreecam disabled");
+            return true;  // 不阻塞游戏启动
+        }
         // /fc 指令
         gSendTarget = pl::memory::resolveVtableFunction(kSenderRtti, kSenderSendSlot, kLib);
         if (gSendTarget) {
@@ -726,6 +1179,19 @@ public:
         }
         log.info("ClientInputUpdateSystemInternal::tick {:#x}", static_cast<unsigned long long>(gInputUpdateTarget));
 
+        // v0.8.0：禁止交互 / 地下看洞穴 / 隐藏手和界面 / 看见身体 / 自动回魂
+        installGuard();
+        gUpdateCullerTarget = hookAt(kUpdateCullerVa, reinterpret_cast<void *>(&updateCullerDetour), &gOrigUpdateCuller);
+        gHideHudTarget = hookAt(kGetHideHudVa, reinterpret_cast<void *>(&hideHudDetour), &gOrigHideHud);
+        gHideHandTarget = hookAt(kGetHideHandVa, reinterpret_cast<void *>(&hideHandDetour), &gOrigHideHand);
+        gVisibilityTarget = hookAt(kVisibilityTickVa, reinterpret_cast<void *>(&visibilityDetour), &gOrigVisibility);
+        gEntityEventTarget = hookAt(kEntityEventVa, reinterpret_cast<void *>(&entityEventDetour), &gOrigEntityEvent);
+        log.info("guard {}/{}, culler {:#x}, hideHud {:#x}, hideHand {:#x}, visibility {:#x}, entityEvent {:#x}",
+                 gGuardCount, kGuardCount, static_cast<unsigned long long>(gUpdateCullerTarget),
+                 static_cast<unsigned long long>(gHideHudTarget), static_cast<unsigned long long>(gHideHandTarget),
+                 static_cast<unsigned long long>(gVisibilityTarget),
+                 static_cast<unsigned long long>(gEntityEventTarget));
+
         // 1) 逆向接口：RTTI → 系统适配器 vtable 槽 6（tick）→ tick 里调用的、
         //    且字节符合签名的那个函数（就地比对，不扫整个库）
         std::uintptr_t viaRtti = 0;
@@ -759,16 +1225,30 @@ public:
     }
 
     bool enable() {
+        if (!gVersionOk) {
+            // 版本不对：只在菜单里说明，不提供任何功能
+            (void)pl::modmenu::ModuleBuilder(kModuleId, "灵魂出窍（未启用）")
+                .modId(self().getId())
+                .description("只支持 Minecraft 1.26.20（arm64）。当前游戏版本不同，为了安全没有启用。")
+                .defaultEnabled(false)
+                .registerModule();
+            return true;
+        }
         const bool ok =
             pl::modmenu::ModuleBuilder(kModuleId, "灵魂出窍")
                 .modId(self().getId())
-                .description("灵魂离开身体自由飞行，身体留在原地。")
+                .description("灵魂离开身体自由飞行，身体留在原地。/fc 出窍或回来，/fc speed 数字 改速度。")
                 .defaultEnabled(true)
                 .onToggle(onModuleToggle)
                 .config("speed", "飞行速度（格/秒）", pl::modmenu::ConfigType::SliderFloat, "8", "1", "40")
                 .config("maxDistance", "最远距离（格）", pl::modmenu::ConfigType::SliderFloat, "64", "8", "256")
                 .config("restoreLook", "回到身体时恢复出窍前的朝向", pl::modmenu::ConfigType::Toggle, "true")
                 .config("flyBack", "回到身体时飞回去（关掉=瞬间回去）", pl::modmenu::ConfigType::Toggle, "true")
+                .config("seeBody", "第一人称也能看到自己的身体", pl::modmenu::ConfigType::Toggle, "true")
+                .config("hideHand", "飞行时隐藏手", pl::modmenu::ConfigType::Toggle, "true")
+                .config("hideHud", "飞行时隐藏整个界面（可能连聊天按钮也藏起来）", pl::modmenu::ConfigType::Toggle, "false")
+                .config("xray", "钻进地下时能看到洞穴", pl::modmenu::ConfigType::Toggle, "true")
+                .config("leaveOnHit", "身体被打时自动回魂", pl::modmenu::ConfigType::Toggle, "true")
                 .config("showHud", "显示诊断文字", pl::modmenu::ConfigType::Toggle, "true")
                 .onConfigChanged(onConfig)
                 .registerModule();
@@ -784,6 +1264,13 @@ public:
 
     bool unload() {
         gWant.store(false, std::memory_order_relaxed);
+        gOut.store(false, std::memory_order_relaxed);
+        removeGuard();
+        unhookAt(gUpdateCullerTarget, reinterpret_cast<void *>(&updateCullerDetour));
+        unhookAt(gHideHudTarget, reinterpret_cast<void *>(&hideHudDetour));
+        unhookAt(gHideHandTarget, reinterpret_cast<void *>(&hideHandDetour));
+        unhookAt(gVisibilityTarget, reinterpret_cast<void *>(&visibilityDetour));
+        unhookAt(gEntityEventTarget, reinterpret_cast<void *>(&entityEventDetour));
         if (gClientUpdateTarget) {
             pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gClientUpdateTarget),
                                reinterpret_cast<pl::memory::FuncPtr>(&clientUpdateDetour));

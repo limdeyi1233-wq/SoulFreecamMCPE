@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdio>
+#include <string>
 
 #include "SoulLogic.h"
 
@@ -183,6 +184,62 @@ int main() {
         approachAngles(y, p, -3.0f, -0.5f, 0.5f);  // 走 0.283 而不是 -3
         CHECK(y > 3.0f && near(wrapPi(y - 3.0f), 0.1416f, 1e-3f));
         CHECK(near(wrapPi(7.f), 7.f - 6.2831853f, 1e-4f));
+    }
+
+    // 疾跑：水平翻倍，上升速度不变
+    {
+        Soul so;
+        so.start({0, 64, 0});
+        Settings st;
+        st.speed = 10;
+        st.maxDistance = 1000;
+        Input in{0, -1, 0};
+        in.sprint = true;
+        so.step(Quat{}, in, 1.f, st);
+        CHECK(near(so.position().z, -20.f));
+        Soul up;
+        up.start({0, 64, 0});
+        Input v{0, 0, 1};
+        v.sprint = true;
+        up.step(Quat{}, v, 1.f, st);
+        CHECK(near(up.position().y, 74.f));
+    }
+    // 疾跑锁存
+    {
+        SprintLatch l;
+        CHECK(!l.update(false, false, true));
+        CHECK(l.update(true, false, true));    // 往前推着按下
+        CHECK(l.update(false, false, true));   // 松开键仍保持
+        CHECK(!l.update(false, false, false));  // 不再往前 → 结束
+        CHECK(!l.update(true, false, false));   // 没往前推时按下不算
+        CHECK(!l.update(true, false, true));    // 一直按着不是新的按下
+        CHECK(l.update(false, true, true));     // 游戏自己的疾跑状态
+    }
+    // /fc 指令解析
+    {
+        auto P = [](const char *s) { return parseFcCommand(s, std::char_traits<char>::length(s)); };
+        CHECK(P("/fc").kind == FcCommand::Toggle);
+        CHECK(P(" fc ").kind == FcCommand::Toggle);
+        CHECK(P("/FC").kind == FcCommand::Toggle);
+        CHECK(P("/fcx").kind == FcCommand::None);
+        CHECK(P("/f").kind == FcCommand::None);
+        CHECK(P("/say hi").kind == FcCommand::None);
+        CHECK(P("/fc speed 20").kind == FcCommand::Speed && near(P("/fc speed 20").value, 20.f));
+        CHECK(P("/fc Speed 2.5").kind == FcCommand::Speed && near(P("/fc Speed 2.5").value, 2.5f));
+        CHECK(near(P("/fc speed 999").value, kMaxSpeed));
+        CHECK(near(P("/fc speed 0.2").value, kMinSpeed));
+        CHECK(P("/fc speed").kind == FcCommand::BadSpeed);
+        CHECK(P("/fc speed abc").kind == FcCommand::BadSpeed);
+        CHECK(P("/fc fly").kind == FcCommand::BadSpeed);
+    }
+    // 保持计时
+    {
+        HoldTimer h;
+        CHECK(!h.update(false, 0.1f, 3.f));
+        CHECK(h.update(true, 0.1f, 3.f));
+        CHECK(h.update(false, 1.f, 3.f));
+        CHECK(h.update(false, 1.5f, 3.f));
+        CHECK(!h.update(false, 1.f, 3.f));
     }
 
     if (gFail) {
