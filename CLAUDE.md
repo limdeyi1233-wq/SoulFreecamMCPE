@@ -15,7 +15,8 @@ Minecraft 基岩版 Android 原生模组，通过 **LeviLauncher + preloader-and
 
 - **v0.4.0 已在平板测通**，能出窍飞行。
 - v0.5.0 真机：身体仍会往前走（清输入太晚）。
-- v0.6.0（待真机测）：hook `ClientInputUpdateSystemInternal` 槽 6，输入一写好就截走（第 9 节）。
+- v0.6.0 真机：身体仍会走。
+- v0.6.1（待真机测）：再清原始摇杆 +0x04/+0x08（会被打包发给服务器端，第 10 节）；HUD 第一行显示版本。
 - 代码在分支 `rewrite/soul-freecam`（PR #2，未合并）。旧 PR #1（`fix/freecam-camera-hook`）作废，可关闭。
 - `main` 上是旧版（鞘翅/早期灵魂出窍），只作历史参考。
 

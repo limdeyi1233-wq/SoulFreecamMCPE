@@ -73,6 +73,7 @@ constexpr std::size_t kCameraPos = 0x38;  // CameraFlyMoveSystem 确认
 constexpr std::size_t kCameraRot = 0x28;  // 已确认
 
 constexpr const char *kModuleId = "soul_freecam";
+constexpr const char *kVersion = "0.6.1";
 // ---- 移动输入（逆向接口）----
 constexpr std::string_view kClientInstanceRtti = "14ClientInstance";
 constexpr std::size_t kClientUpdateSlot = 24;
@@ -88,6 +89,15 @@ constexpr unsigned kBitSneak = 0;
 constexpr std::size_t kMoveInputDerived = 0x60;
 constexpr unsigned kDerivedJump = 2;
 constexpr unsigned kDerivedSneak = 3;
+// 派生位 2..5 每 tick 开头都被清掉再重算（0x9c544f8..0x9c54534），清掉它们只影响本 tick
+constexpr std::uint16_t kDerivedMoveBits = 0x3c;
+// +0x04/+0x08 原始摇杆；+0x00 原始按键位。两者每 tick 都由 ClientInputUpdateSystemInternal
+// 从输入源整段拷进来（0x9c544c8: str w8,[x19]；0x9c544d0: stur d0,[x19,#4]），清了下一 tick 会重写。
+// 位 0x11/0x12 和 7/0 一样映射到派生位 2/3（上升/下降），也一起清。
+constexpr std::size_t kMoveInputRaw = 0x04;
+constexpr unsigned kBitUp = 0x11;
+constexpr unsigned kBitDown = 0x12;
+constexpr std::uint32_t kRawMoveBits = (1u << kBitJump) | (1u << kBitSneak) | (1u << kBitUp) | (1u << kBitDown);
 // 唯一写移动向量 +0x24/+0x28 的系统（0x9c54674: stp s0, s1, [x19, #0x24]）。
 // 它的 tick（vtable 槽 6，0x9c50cd4）跑完立刻把输入取走并清零，后面所有身体移动系统读到的都是 0。
 constexpr std::string_view kInputUpdateRtti = "31ClientInputUpdateSystemInternal";
@@ -267,15 +277,21 @@ soul::Input takeMoveInput() {
     if (!comp) return in;
     auto *flags = reinterpret_cast<std::uint32_t *>(comp + kMoveInputFlags);
     auto *move = reinterpret_cast<float *>(comp + kMoveInputVec);
+    auto *raw = reinterpret_cast<float *>(comp + kMoveInputRaw);
+    auto *derived = reinterpret_cast<std::uint16_t *>(comp + kMoveInputDerived);
     in.localX = -move[0];
     in.localZ = -move[1];
-    if (*flags & (1u << kBitJump)) in.vertical += 1.f;
-    if (*flags & (1u << kBitSneak)) in.vertical -= 1.f;
+    const std::uint32_t f = *flags;
+    const std::uint16_t dv = *derived;
+    if ((f & ((1u << kBitJump) | (1u << kBitUp))) || (dv & (1u << kDerivedJump))) in.vertical += 1.f;
+    if ((f & ((1u << kBitSneak) | (1u << kBitDown))) || (dv & (1u << kDerivedSneak))) in.vertical -= 1.f;
     move[0] = 0.f;
     move[1] = 0.f;
-    *flags &= ~((1u << kBitJump) | (1u << kBitSneak));
-    auto *derived = reinterpret_cast<std::uint16_t *>(comp + kMoveInputDerived);
-    *derived = static_cast<std::uint16_t>(*derived & ~((1u << kDerivedJump) | (1u << kDerivedSneak)));
+    // 原始摇杆也要清：打包给服务器端的输入里会带上它（0x9c0e9d8: ldur d0, [x19, #4]）
+    raw[0] = 0.f;
+    raw[1] = 0.f;
+    *flags = f & ~kRawMoveBits;
+    *derived = static_cast<std::uint16_t>(dv & ~kDerivedMoveBits);
     return in;
 }
 
@@ -334,7 +350,11 @@ void drawHud() {
         pl::modmenu::submitDrawCommands(kModuleId, {});
         return;
     }
-    char l1[192], l2[192], l3[128];
+    char l0[160], l1[192], l2[192], l3[128];
+    // 第一行放最重要的：版本、状态、截输入次数、身体偏移（方便截图/口述）
+    std::snprintf(l0, sizeof l0, "SoulFreecam v%s  %s  iu:%d/%u  body:%.2f max:%.2f", kVersion,
+                  gSoul.returning() ? "RETURN" : gSoul.active() ? "OUT" : "off", gInputUpdateTarget ? 1 : 0,
+                  gInputTicks.load(std::memory_order_relaxed), gBody.drift(), gBody.maxDrift());
     std::snprintf(l1, sizeof l1,
                   "SOUL %s  via:%s  fc:%d  w:%d/%d  ci:%d mi:%d iu:%d/%u  check:%d/%d  in:%.1f %.1f %.1f  calls:%u",
                   gSoul.active() ? "ON" : "off", gTargetSource, gSendTarget ? 1 : 0,
@@ -351,17 +371,17 @@ void drawHud() {
     const bool showNotice = std::chrono::steady_clock::now() < gNoticeUntil;
     std::snprintf(l3, sizeof l3, "%s", showNotice ? gNotice.c_str() : "");
 
-    pl::modmenu::DrawCommand cmds[3]{};
-    const char *texts[3] = {l1, l2, l3};
-    for (int i = 0; i < 3; ++i) {
+    pl::modmenu::DrawCommand cmds[4]{};
+    const char *texts[4] = {l0, l1, l2, l3};
+    for (int i = 0; i < 4; ++i) {
         cmds[i].type = pl::modmenu::DrawCommandType::Text;
         cmds[i].x = 24.f;
-        cmds[i].y = 120.f + 20.f * static_cast<float>(i);
-        cmds[i].size = 14.f;
-        cmds[i].color = i == 2 ? 0xFFFFD040u : (gSoul.active() ? 0xFF80E0FFu : 0xFFFFFFFFu);
+        cmds[i].y = 120.f + 22.f * static_cast<float>(i);
+        cmds[i].size = i == 0 ? 18.f : 14.f;
+        cmds[i].color = i == 3 ? 0xFFFFD040u : (gSoul.active() ? 0xFF80E0FFu : 0xFFFFFFFFu);
         cmds[i].text = texts[i];
     }
-    pl::modmenu::submitDrawCommands(kModuleId, std::span<const pl::modmenu::DrawCommand>(cmds, 3));
+    pl::modmenu::submitDrawCommands(kModuleId, std::span<const pl::modmenu::DrawCommand>(cmds, 4));
 }
 
 void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
