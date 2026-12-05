@@ -1,0 +1,60 @@
+# 灵魂出窍（SoulFreecam）—— 给 Claude 的项目说明
+
+Minecraft 基岩版 Android 原生模组，通过 **LeviLauncher + preloader-android SDK** 加载。
+目标：`libminecraftpe.so` **1.26.20**（arm64-v8a，MD5 `91f59829cceb47e82020ac5e471591b2`）。
+用户在平板上实测，不在电脑上跑游戏。
+
+## 硬性要求（用户定的，不要偏离）
+
+- **只用原生 hook**；用到的每个地址/偏移/vtable 槽都必须是**逆向确认过**的。不能猜，不能照搬别的版本的符号。新地址要在 `docs/` 里写明依据。
+- 用聊天指令 **`/fc`** 开关出窍。
+- 操控像**旁观者模式**：摇杆移动、跳上升、潜行下降、滑屏转视角。**不要加任何屏幕按钮。**
+- 只依赖一个核心 hook（`UpdatePlayerFromCamera`），能不加 hook 就不加。
+
+## 当前状态（2026-12-05）
+
+- **v0.4.0 已在平板测通**，能出窍飞行。
+- 代码在分支 `rewrite/soul-freecam`（PR #2，未合并）。旧 PR #1（`fix/freecam-camera-hook`）作废，可关闭。
+- `main` 上是旧版（鞘翅/早期灵魂出窍），只作历史参考。
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `src/SoulMod.cpp` | hook 安装、/fc、相机写回、HUD 诊断文字 |
+| `src/SoulLogic.h` | 纯逻辑（飞行、距离拴绳等），平台无关，可在电脑上测 |
+| `tests/test_soul.cpp` | 逻辑测试 |
+| `docs/静态分析补充.md` | **关键地址和推导过程**（先看这个） |
+| `docs/接口逆向.md` | RTTI → typeinfo → vtable 表 |
+| `docs/签名记录.md` | 签名及复现方法 |
+| `ghidra_scripts/` | Ghidra 脚本（DecompAt/DecompFunc/ScanRegion…）和 PowerShell 查找脚本（find_rtti/find_vtable/find_sig） |
+
+## 关键地址（文件 VA；Ghidra 里要 +0x100000）
+
+| 东西 | 地址 / 偏移 |
+|---|---|
+| `UpdatePlayerFromCamera` | `0x8a42900`（RTTI 系统适配器 vtable 槽 6 → `0x8a7adb0` 里的 BL，再与全库签名互相核对） |
+| Camera 朝向四元数 | `Camera+0x28`（x,y,z,w） |
+| 相机位置写入 | `CameraComponent+0x38`（同游戏 CameraFlyMoveSystem `0x11e73fec`） |
+| 移动输入 | CameraAPI vtable 槽 8 → `getMoveInput(ClientInstance&)` |
+| ClientInstance | vtable 槽 24（update）`0x9b7b418`；槽 31 getLocalPlayer `0x9b7f7b0` |
+| 写回时机 | 9 个写 CameraComponent 的相机系统 tick（各自 vtable 槽 6）之后再写一次 |
+| `/fc` | `LoopbackPacketSender` vtable `0x13b3b790` 槽 3 `send` `0xcc89f38`，拦 id `0x4d` CommandRequestPacket |
+
+注意：对象里的 vptr 指向**地址点 = vtable 表头 + 0x10**，比较 vptr 时别用表头。
+
+## 构建与测试
+
+```bash
+cmake -B build && cmake --build build && ctest --test-dir build   # 电脑上跑逻辑测试
+```
+
+手机包：推到 GitHub → Actions `build` → 下载 `SoulFreecam-levipack` 导入 LeviLauncher。
+包内结构必须是 `soul_freecam/manifest.json` + `soul_freecam/libsoul_freecam.so`。
+改版本号时同时改 `manifest.json` 和 `.github/workflows/build.yml` 里的文件名。
+
+## 本机环境
+
+- Windows，`git` / `gh` 不在 PATH；git 用 GitHub Desktop 自带的：
+  `%LOCALAPPDATA%\GitHubDesktop\app-*\resources\app\git\cmd\git.exe`
+- 用户用中文交流。
