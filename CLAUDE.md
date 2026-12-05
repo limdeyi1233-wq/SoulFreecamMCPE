@@ -14,6 +14,7 @@ Minecraft 基岩版 Android 原生模组，通过 **LeviLauncher + preloader-and
 ## 当前状态（2026-12-05）
 
 - **v0.4.0 已在平板测通**，能出窍飞行。
+- v0.5.0（待真机测）：HUD 显示身体偏移 `body drift`；回到身体改为平滑飞回（docs/静态分析补充.md 第 8 节）。
 - 代码在分支 `rewrite/soul-freecam`（PR #2，未合并）。旧 PR #1（`fix/freecam-camera-hook`）作废，可关闭。
 - `main` 上是旧版（鞘翅/早期灵魂出窍），只作历史参考。
 

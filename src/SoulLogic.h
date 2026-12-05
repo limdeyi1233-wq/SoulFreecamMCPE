@@ -82,23 +82,65 @@ private:
     int mGood{};
 };
 
+// 回到身体的飞回动画：每帧朝目标走「剩余距离的一部分」（指数趋近），
+// 但不低于 minSpeed，最多 maxTime 秒，到了就结束。
+struct ReturnSettings {
+    float rate{10.f};      // 指数趋近速率（1/秒），越大越快
+    float minSpeed{6.f};   // 最慢也有这么快（格/秒），避免最后一段磨蹭
+    float maxTime{1.5f};   // 超时直接贴回去
+    float arriveDist{0.05f};
+};
+
 class Soul {
 public:
+    // active：灵魂在外面（包括正在飞回）；returning：正在飞回
     [[nodiscard]] bool active() const { return mActive; }
+    [[nodiscard]] bool returning() const { return mReturning; }
     [[nodiscard]] Vec3 anchor() const { return mAnchor; }
     [[nodiscard]] Vec3 position() const { return mPos; }
     [[nodiscard]] float distance() const { return length(mPos - mAnchor); }
 
     void start(Vec3 body) {
         mActive = true;
+        mReturning = false;
         mAnchor = body;
         mPos = body;
     }
-    void stop() { mActive = false; }
+    // 立即结束（换世界等异常情况用）
+    void stop() {
+        mActive = false;
+        mReturning = false;
+    }
+    // 开始飞回身体；飞回途中再调用 cancelReturn() 可以继续自由飞
+    void beginReturn() {
+        if (mActive) {
+            mReturning = true;
+            mReturnTime = 0.f;
+        }
+    }
+    void cancelReturn() { mReturning = false; }
+
+    // 飞回一帧。body = 身体当前的相机（眼睛）位置。
+    // 返回 true 表示已经到达（此时 active() 变为 false）。
+    bool stepReturn(Vec3 body, float dt, const ReturnSettings &r = {}) {
+        if (!mActive || !mReturning) return !mActive;
+        mReturnTime += dt;
+        const Vec3 off = body - mPos;
+        const float d = length(off);
+        float move = d * (1.f - std::exp(-r.rate * dt));
+        if (move < r.minSpeed * dt) move = r.minSpeed * dt;
+        if (d <= r.arriveDist || move >= d || mReturnTime >= r.maxTime) {
+            mPos = body;
+            stop();
+            return true;
+        }
+        mPos = mPos + off * (move / d);
+        return false;
+    }
 
     // 每帧调用：按输入移动灵魂，返回要写进相机的坐标
     Vec3 step(const Quat &look, const Input &in, float dt, const Settings &s) {
-        if (!mActive) return mPos;
+        if (!mActive || mReturning) return mPos;
         Vec3 dir = rotate(look, {in.localX, 0.f, in.localZ});
         dir.y += in.vertical;
         const float len = length(dir);
@@ -116,8 +158,40 @@ public:
 
 private:
     bool mActive{};
+    bool mReturning{};
+    float mReturnTime{};
     Vec3 mAnchor{};
     Vec3 mPos{};
+};
+
+// 从相机写回系统里「看到」身体的相机位置：
+// 系统 tick 跑完后，+0x38 如果不等于我们上次写的灵魂坐标，就是游戏按身体重算出来的值。
+// 记下出窍后第一次看到的值作为参考，之后的偏离 = 身体被挪动了多少（诊断用）。
+class BodyTracker {
+public:
+    void reset() { *this = BodyTracker{}; }
+    // written = 本帧系统跑完后的 +0x38；ours = 我们写进去的灵魂坐标
+    void observe(Vec3 written, Vec3 ours) {
+        if (written.x == ours.x && written.y == ours.y && written.z == ours.z) return;
+        if (!plausibleWorldPos(written)) return;
+        mLast = written;
+        if (!mHasRef) {
+            mRef = written;
+            mHasRef = true;
+        }
+        const float d = length(written - mRef);
+        if (d > mMaxDrift) mMaxDrift = d;
+    }
+    [[nodiscard]] bool valid() const { return mHasRef; }
+    [[nodiscard]] Vec3 last() const { return mLast; }
+    [[nodiscard]] float drift() const { return mHasRef ? length(mLast - mRef) : 0.f; }
+    [[nodiscard]] float maxDrift() const { return mMaxDrift; }
+
+private:
+    bool mHasRef{};
+    Vec3 mRef{};
+    Vec3 mLast{};
+    float mMaxDrift{};
 };
 
 }  // namespace soul

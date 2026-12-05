@@ -19,7 +19,9 @@
 //
 // 灵魂出窍时：
 //   * 跳过原函数 → 身体不再跟着视角转，留在原地
-//   * 把灵魂坐标写进 Camera+0x18 → 画面离开身体
+//   * 把灵魂坐标写进 CameraComponent+0x38 → 画面离开身体
+//   * 再输 /fc：灵魂平滑飞回身体那边的相机位置（相机系统按身体算出的 +0x38，
+//     在写回前读到），到了才恢复身体控制；飞回途中再输 /fc 可以接着飞
 //   * 旁观者式操作：摇杆 / 跳 / 潜行 驱动灵魂，身体不动，滑屏转视角
 //     输入来自 MoveInputComponent，取法和游戏自带飞行相机完全一样：
 //       CameraAPI vtable 槽 8（0x8a3d730）第一个 BL = getMoveInput(ClientInstance&)（0xa429c68）
@@ -203,12 +205,15 @@ int gWriterHooked = 0;
 void *gActiveCam = nullptr;
 soul::Vec3 gSoulPos{};
 bool gSoulOn = false;
+soul::BodyTracker gBody;  // 身体那边的相机位置（诊断 + 飞回的目标）
 
 template <std::size_t N>
 void writerTickDetour(void *a, void *b, void *c, void *d) {
     if (gWriterOrig[N]) gWriterOrig[N](a, b, c, d);
     if (gSoulOn && gActiveCam) {
-        *reinterpret_cast<soul::Vec3 *>(static_cast<char *>(gActiveCam) + 0x38) = gSoulPos;
+        auto *pos = reinterpret_cast<soul::Vec3 *>(static_cast<char *>(gActiveCam) + kCameraPos);
+        gBody.observe(*pos, gSoulPos);  // 系统按身体算出的值，先记下再覆盖
+        *pos = gSoulPos;
     }
 }
 
@@ -262,6 +267,7 @@ soul::Input takeMoveInput() {
 std::atomic<float> gSpeed{8.f};
 std::atomic<float> gMaxDist{64.f};
 std::atomic<bool> gShowHud{true};
+std::atomic<bool> gFlyBack{true};
 
 // ---- 只在游戏线程用 ----
 soul::Soul gSoul;
@@ -282,7 +288,7 @@ void drawHud() {
         pl::modmenu::submitDrawCommands(kModuleId, {});
         return;
     }
-    char l1[160], l2[128], l3[128];
+    char l1[160], l2[192], l3[128];
     std::snprintf(l1, sizeof l1,
                   "SOUL %s  via:%s  fc:%d  w:%d/%d  ci:%d mi:%d  check:%d/%d  in:%.1f %.1f %.1f  calls:%u",
                   gSoul.active() ? "ON" : "off", gTargetSource, gSendTarget ? 1 : 0,
@@ -291,8 +297,10 @@ void drawHud() {
                   gValidator.progress(), soul::PosValidator::kNeeded, gLastInput.localX,
                   gLastInput.localZ, gLastInput.vertical, gCalls);
     const soul::Vec3 p = gSoul.active() ? gSoul.position() : gLastCam;
-    std::snprintf(l2, sizeof l2, "cam %.1f %.1f %.1f  dist %.1f", p.x, p.y, p.z,
-                  gSoul.active() ? gSoul.distance() : 0.f);
+    std::snprintf(l2, sizeof l2, "cam %.1f %.1f %.1f  dist %.1f  %s  body drift %.2f (max %.2f)%s", p.x,
+                  p.y, p.z, gSoul.active() ? gSoul.distance() : 0.f,
+                  gSoul.returning() ? "RETURN" : gSoul.active() ? "OUT" : "-", gBody.drift(), gBody.maxDrift(),
+                  gBody.valid() ? "" : " ?");
     const bool showNotice = std::chrono::steady_clock::now() < gNoticeUntil;
     std::snprintf(l3, sizeof l3, "%s", showNotice ? gNotice.c_str() : "");
 
@@ -322,6 +330,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
         gSoulOn = false;
         gActiveCam = nullptr;
         gValidator.reset();
+        gBody.reset();
         dt = 0.f;
     }
     if (dt > 0.1f) dt = 0.1f;
@@ -342,6 +351,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
         if (want) {
             if (gValidator.ok()) {
                 gSoul.start(*pos);
+                gBody.reset();
                 notice("soul: out of body");
             } else {
                 gWant.store(false, std::memory_order_relaxed);
@@ -349,24 +359,46 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
                 gNotice += gTargetSource == std::string_view("none") ? " (no hook)" : "";
             }
         }
-    } else if (!want) {
-        gSoul.stop();
-        gSoulOn = false;
-        gActiveCam = nullptr;
-        notice("soul: back to body");
+    } else if (!want && !gSoul.returning()) {
+        if (gFlyBack.load(std::memory_order_relaxed)) {
+            gSoul.beginReturn();
+            notice("soul: returning to body");
+        } else {
+            gSoul.stop();
+            gSoulOn = false;
+            gActiveCam = nullptr;
+            notice("soul: back to body");
+        }
+    } else if (want && gSoul.returning()) {
+        gSoul.cancelReturn();  // 飞回途中又输了 /fc：接着飞
+        notice("soul: out of body");
     }
 
     if (gSoul.active()) {
+        // 飞回途中也继续吃掉移动输入，身体要等灵魂到了才能动
         const soul::Input in = takeMoveInput();
         gLastInput = in;
-        const soul::Settings st{gSpeed.load(std::memory_order_relaxed),
-                                gMaxDist.load(std::memory_order_relaxed)};
-        *pos = gSoul.step(*rot, in, dt, st);
-        gActiveCam = camera;
-        gSoulPos = *pos;
-        gSoulOn = true;
-        if (gCalls % 6 == 0) drawHud();
-        return;  // 不调原函数：身体不跟着视角转
+        bool arrived = false;
+        if (gSoul.returning()) {
+            // 目标 = 身体那边当前的相机位置（身体如果被推走/掉下去也能追上）；没看到过就回出发点
+            arrived = gSoul.stepReturn(gBody.valid() ? gBody.last() : gSoul.anchor(), dt);
+            *pos = gSoul.position();
+        } else {
+            const soul::Settings st{gSpeed.load(std::memory_order_relaxed),
+                                    gMaxDist.load(std::memory_order_relaxed)};
+            *pos = gSoul.step(*rot, in, dt, st);
+        }
+        if (!arrived) {
+            gActiveCam = camera;
+            gSoulPos = *pos;
+            gSoulOn = true;
+            if (gCalls % 6 == 0) drawHud();
+            return;  // 不调原函数：身体不跟着视角转
+        }
+        // 到了：这一帧起恢复正常（相机系统重新按身体算位置，身体跟视角）
+        gSoulOn = false;
+        gActiveCam = nullptr;
+        notice("soul: back to body");
     }
 
     if (gCalls % 6 == 0) drawHud();
@@ -430,6 +462,8 @@ void onConfig(std::string_view, std::string_view key, std::string_view value) {
     } else if (key == "maxDistance") {
         const float f = std::strtof(v.c_str(), nullptr);
         if (f > 0.f) gMaxDist.store(f, std::memory_order_relaxed);
+    } else if (key == "flyBack") {
+        gFlyBack.store(v == "true" || v == "1", std::memory_order_relaxed);
     } else if (key == "showHud") {
         gShowHud.store(v == "true" || v == "1", std::memory_order_relaxed);
     }
@@ -530,6 +564,7 @@ public:
                 .onToggle(onModuleToggle)
                 .config("speed", "飞行速度（格/秒）", pl::modmenu::ConfigType::SliderFloat, "8", "1", "40")
                 .config("maxDistance", "最远距离（格）", pl::modmenu::ConfigType::SliderFloat, "64", "8", "256")
+                .config("flyBack", "回到身体时飞回去（关掉=瞬间回去）", pl::modmenu::ConfigType::Toggle, "true")
                 .config("showHud", "显示诊断文字", pl::modmenu::ConfigType::Toggle, "true")
                 .onConfigChanged(onConfig)
                 .registerModule();
