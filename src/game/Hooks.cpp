@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -46,6 +47,17 @@ constexpr std::size_t kLevelRendererPlayer = 0x430;
 constexpr std::size_t kLevelRendererPlayerCamPos = 0x614;
 constexpr std::size_t kActorEntityContext = 0x8;
 constexpr std::uint32_t kMoveInputComponentId = 0x018B1887;
+
+// ---- 以下由 RTTI/vtable 静态分析确认（libminecraftpe.so MD5 91f59829...）----
+// LocalPlayer vtable 地址点（typeinfo @0x139f8a30，表头 @0x139f7a00）
+constexpr std::uintptr_t kLocalPlayerVtableAddrPoint = 0x139f7a10u;
+// ClientInstance 主 vtable 槽 31 = getLocalPlayer()（函数 0x9b7f7b0，
+// 读 this+0x240 的实体引用，有效才返回 LocalPlayer*，否则返回 nullptr）
+constexpr std::size_t kClientInstanceGetLocalPlayerSlot = 31;
+// Camera 结构：+0x28..+0x34 是朝向四元数（已由 0x11e99cd0 getForward 确认）。
+// 位置向量的偏移【未确认】：Camera 的比较函数 0x11e99a2c 依次比 +0x18/+0x1c/+0x20、
+// 再比 +0x28.. 朝向，所以 +0x18 最可能是 mPosition。运行时会再自动校验一遍。
+constexpr int kCameraPosGuess = 0x18;
 
 constexpr std::string_view kSigUpdatePlayerFromCamera =
     "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? 91 "
@@ -202,6 +214,16 @@ std::atomic<float> gPlayerPosX{0.f};
 std::atomic<float> gPlayerPosY{0.f};
 std::atomic<float> gPlayerPosZ{0.f};
 
+// Camera 对象里的位置字段是否已校验可用（见 kCameraPosGuess）
+std::atomic<bool> gCameraObjPosOk{false};
+std::atomic<int> gCameraObjCalls{0};
+
+inline bool plausibleWorldPos(const RawVec3 &v) {
+    auto ok = [](float f) { return std::isfinite(f) && std::fabs(f) < 3.0e7f; };
+    return ok(v.x) && ok(v.y) && ok(v.z) && v.y > -2048.f && v.y < 4096.f &&
+           !(v.x == 0.f && v.y == 0.f && v.z == 0.f);
+}
+
 float gSavedQuat[4]{0.f, 0.f, 0.f, 1.f};
 void *gSavedCamera = nullptr;
 bool gWasActive = false;
@@ -245,6 +267,19 @@ void *clientInstanceUpdateDetour(void *client, bool a2) {
     void *ret = gOrigClientUpdate ? gOrigClientUpdate(client, a2) : nullptr;
     if (!client) return ret;
 
+    // 优先用 ClientInstance::getLocalPlayer()（虚表槽 31），拿不到再用 applyTurnDelta 缓存的
+    {
+        using GetLP = void *(*)(void *);
+        auto **vt = *reinterpret_cast<void ***>(client);
+        if (vt && vt[kClientInstanceGetLocalPlayerSlot]) {
+            void *lp = reinterpret_cast<GetLP>(vt[kClientInstanceGetLocalPlayerSlot])(client);
+            if (lp && *reinterpret_cast<std::uintptr_t *>(lp) == gLocalPlayerVtable) {
+                gCachedPlayer.store(lp, std::memory_order_relaxed);
+            } else if (!lp) {
+                gCachedPlayer.store(nullptr, std::memory_order_relaxed);  // 退出世界后别留野指针
+            }
+        }
+    }
     void *player = gCachedPlayer.load(std::memory_order_relaxed);
 
     // 读玩家真实坐标，并顺便在 LevelRenderer 里找「和它一致的三连 float」
@@ -284,13 +319,17 @@ void *clientInstanceUpdateDetour(void *client, bool a2) {
         gBaseCamY.store(camPos->y, std::memory_order_relaxed);
         gBaseCamZ.store(camPos->z, std::memory_order_relaxed);
 
-        if (!gOverrideCam.load(std::memory_order_relaxed)) {
+        if (!gOverrideCam.load(std::memory_order_relaxed) &&
+            !gCameraObjPosOk.load(std::memory_order_relaxed)) {
             gPlayerPosX.store(camPos->x, std::memory_order_relaxed);
             gPlayerPosY.store(camPos->y, std::memory_order_relaxed);
             gPlayerPosZ.store(camPos->z, std::memory_order_relaxed);
         }
 
-        if (gOverrideCam.load(std::memory_order_relaxed)) {
+        // 相机对象那条路（updatePlayerFromCameraDetour）能用时，就不再碰 LevelRenderer，
+        // 避免对没验证过的 0x614 乱写内存
+        if (gOverrideCam.load(std::memory_order_relaxed) &&
+            !gCameraObjPosOk.load(std::memory_order_relaxed)) {
             const float tx = gTargetCamX.load(std::memory_order_relaxed);
             const float ty = gTargetCamY.load(std::memory_order_relaxed);
             const float tz = gTargetCamZ.load(std::memory_order_relaxed);
@@ -345,6 +384,38 @@ void updatePlayerFromCameraDetour(void *camera, void *component, void *player) {
     if (!gOrigUpdatePlayer) return;
 
     const bool active = gOverrideCam.load(std::memory_order_relaxed);
+    gCameraObjCalls.fetch_add(1, std::memory_order_relaxed);
+
+    // ---- 相机位置：直接读写 Camera 对象 ----
+    // 没开灵魂出窍时：读 camera+0x18，校验它像不像「玩家眼睛位置」，
+    // 像就把它当成锚点（玩家位置），并认定这个字段可写。
+    // 开着时：把 Freecam 算出来的目标坐标写进去。
+    if (camera) {
+        auto *camPos = reinterpret_cast<RawVec3 *>(static_cast<char *>(camera) + kCameraPosGuess);
+        if (!active) {
+            const RawVec3 v = *camPos;
+            bool ok = plausibleWorldPos(v);
+            const float fx = gPlayerX.load(std::memory_order_relaxed);
+            const float fy = gPlayerY.load(std::memory_order_relaxed);
+            const float fz = gPlayerZ.load(std::memory_order_relaxed);
+            if (ok && !(fx == 0.f && fy == 0.f && fz == 0.f)) {
+                // 有玩家脚底坐标时再加一道：XZ 相差 < 6 格（第三人称会退后几格），Y 在脚底上下 8 格内
+                ok = std::fabs(v.x - fx) < 6.f && std::fabs(v.z - fz) < 6.f &&
+                     std::fabs(v.y - fy) < 8.f;
+            }
+            gCameraObjPosOk.store(ok, std::memory_order_relaxed);
+            if (ok) {
+                gPlayerPosX.store(v.x, std::memory_order_relaxed);
+                gPlayerPosY.store(v.y, std::memory_order_relaxed);
+                gPlayerPosZ.store(v.z, std::memory_order_relaxed);
+            }
+        } else if (gCameraObjPosOk.load(std::memory_order_relaxed)) {
+            camPos->x = gTargetCamX.load(std::memory_order_relaxed);
+            camPos->y = gTargetCamY.load(std::memory_order_relaxed);
+            camPos->z = gTargetCamZ.load(std::memory_order_relaxed);
+        }
+    }
+
     if (camera) {
         float q[4]{};
         std::memcpy(q, static_cast<const char *>(camera) + kCameraOrientationOffset, sizeof(q));
@@ -460,10 +531,18 @@ bool install_hooks() {
 
     gAddrClientUpdate = pl::memory::resolveSignature(kSigClientInstanceUpdate, kMinecraftLib);
     if (gAddrClientUpdate != 0) {
-        // 签名在文件里的 VA 是 0x9b7b418，运行时地址 - 它 = 模块基址
-        gModuleBase = gAddrClientUpdate - 0x9b7b418u;
-        // LocalPlayer 的 vtable（文件 VA 0x139f7a00）
-        gLocalPlayerVtable = gModuleBase + 0x139f7a00u;
+        // 模块基址：用 dladdr 取，不再依赖「签名命中地址 - 硬编码 VA」
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<void *>(gAddrClientUpdate), &info) && info.dli_fbase) {
+            gModuleBase = reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+        } else {
+            // 兜底：ClientInstance::update 在文件里的 VA 是 0x9b7b418（vtable 槽 24）
+            gModuleBase = gAddrClientUpdate - 0x9b7b418u;
+        }
+        // LocalPlayer 的 vtable「地址点」= 0x139f7a10。
+        // 旧代码写的 0x139f7a00 是整张表的起点（offset-to-top），
+        // 对象里的 vptr 指向的是 +0x10 的地址点，所以比较永远不相等、玩家永远缓存不到。
+        gLocalPlayerVtable = gModuleBase + kLocalPlayerVtableAddrPoint;
         pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(gAddrClientUpdate),
                          reinterpret_cast<pl::memory::FuncPtr>(&clientInstanceUpdateDetour),
                          reinterpret_cast<pl::memory::FuncPtr *>(&gOrigClientUpdate));
@@ -585,8 +664,12 @@ void update_hud() {
                   gPlayerZ.load(std::memory_order_relaxed));
     const int co = gCamPosOffset.load(std::memory_order_relaxed);
     const int cb = gCamPosBase.load(std::memory_order_relaxed);
-    if (co < 0) {
-        std::snprintf(line5, sizeof(line5), "camoff: not found");
+    if (gCameraObjPosOk.load(std::memory_order_relaxed)) {
+        std::snprintf(line5, sizeof(line5), "camoff: Camera+0x%x ok (calls %d)", kCameraPosGuess,
+                      gCameraObjCalls.load(std::memory_order_relaxed));
+    } else if (co < 0) {
+        std::snprintf(line5, sizeof(line5), "camoff: not found (calls %d)",
+                      gCameraObjCalls.load(std::memory_order_relaxed));
     } else {
         std::snprintf(line5, sizeof(line5), "camoff: %s+0x%x",
                       cb == 0 ? "LRP" : "LR", co);
