@@ -1,9 +1,14 @@
 // SoulMod.cpp —— 灵魂出窍（自由视角）原生模组，LeviLauncher + preloader-android。
 //
-// 只用到下面这些【已静态确认】的东西（libminecraftpe.so 1.26.20，
+// 只用到下面这些【逆向确认】的接口（libminecraftpe.so 1.26.20，
 // MD5 91f59829cceb47e82020ac5e471591b2，见 docs/静态分析补充.md）：
-//   * UpdatePlayerFromCamera (VA 0x8a42900)：每帧按相机朝向转玩家；签名唯一命中
-//     参数 x0 = Camera*，x2 = 玩家
+//   * UpdatePlayerFromCamera (VA 0x8a42900)：每帧按相机朝向转玩家
+//     参数 x0 = 当前激活相机的 Camera，x2 = 玩家
+//     定位方式（优先）：RTTI 接口
+//       StrictTickingSystemFunctionAdapter<&UpdatePlayerFromCameraSystemUtil::
+//       _tickUpdatePlayerFromCamera> 的 vtable 槽 6（tick，VA 0x8a7adb0），
+//       tick 内部 3 次 BL 到 UpdatePlayerFromCamera；在这些 BL 目标里就地比对签名选出它。
+//     兜底：全库扫字节签名（唯一命中），两条路结果会互相核对。
 //   * Camera+0x28：朝向四元数 (x,y,z,w)
 // 唯一的推测：
 //   * Camera+0x18：位置。运行时先用 PosValidator 校验 30 帧，过了才允许写。
@@ -13,6 +18,7 @@
 //   * 把灵魂坐标写进 Camera+0x18 → 画面离开身体
 //   * 屏幕按钮「前 / 后 / 上 / 下」控制飞行，滑屏照常转视角
 //   * 摇杆仍然会让身体走动，出窍时别碰摇杆
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -26,6 +32,7 @@
 #include <pl/ModMenu.hpp>
 #include <pl/memory/Hook.hpp>
 #include <pl/memory/Signature.hpp>
+#include <pl/memory/Vtable.hpp>
 
 #include "SoulLogic.h"
 
@@ -38,6 +45,17 @@ constexpr std::string_view kSigUpdatePlayerFromCamera =
     "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? 91 "
     "54 D0 3B D5 ? ? ? 52";
 
+// UpdatePlayerFromCamera 系统适配器的 RTTI 名（typeinfo 0x13793… 处的 name 字符串）
+constexpr std::string_view kAdapterRtti =
+    "34StrictTickingSystemFunctionAdapterIXadL_ZN32UpdatePlayerFromCameraSystemUtil"
+    "27_tickUpdatePlayerFromCameraERK5ViewTI19StrictEntityContextJKN15MinecraftCamera"
+    "15CameraComponentE8OptionalIKN13VanillaCamera31UpdatePlayerFromCameraComponentEES6_"
+    "IKNS3_28RedirectCameraInputComponentEE7IncludeIJNS3_21ActiveCameraComponentEEEEERKS1_"
+    "IS2_JS5_S9_SE_IJNS3_27DefaultInputCameraComponentEEEEERK14OptionalGlobalI29Camera"
+    "ClientInstanceComponentEEEJEE";
+constexpr std::size_t kAdapterTickSlot = 6;
+constexpr std::size_t kTickScanBytes = 0x880;  // tick 函数长度（0x8a7adb0..0x8a7b630）
+
 constexpr std::size_t kCameraPos = 0x18;  // 推测，运行时校验
 constexpr std::size_t kCameraRot = 0x28;  // 已确认
 
@@ -48,9 +66,48 @@ constexpr const char *kBtnBack = "soul_freecam.back";
 constexpr const char *kBtnUp = "soul_freecam.up";
 constexpr const char *kBtnDown = "soul_freecam.down";
 
+// 在某个地址上就地比对字节签名（"?" 为通配），不扫整个库
+bool matchesAt(std::uintptr_t addr, std::string_view sig) {
+    const auto *p = reinterpret_cast<const std::uint8_t *>(addr);
+    std::size_t i = 0, k = 0;
+    while (i < sig.size()) {
+        while (i < sig.size() && sig[i] == ' ') ++i;
+        if (i >= sig.size()) break;
+        if (sig[i] == '?') {
+            ++i;
+        } else {
+            const unsigned v = static_cast<unsigned>(std::strtoul(std::string(sig.substr(i, 2)).c_str(), nullptr, 16));
+            if (p[k] != v) return false;
+            i += 2;
+        }
+        ++k;
+    }
+    return true;
+}
+
+// tick 函数里所有 BL 的目标中（跳过只有一条 B 的跳板），找出符合签名的那个。
+// 正常只会有 1 个；0 个或多个都视为失败。
+std::uintptr_t findCalleeInTick(std::uintptr_t fn, std::size_t bytes, std::string_view sig) {
+    std::uintptr_t found = 0;
+    const auto *code = reinterpret_cast<const std::uint32_t *>(fn);
+    for (std::size_t i = 0; i < bytes / 4; ++i) {
+        const std::uint32_t insn = code[i];
+        if ((insn >> 26) != 0x25) continue;  // BL imm26
+        std::int64_t imm = insn & 0x3FFFFFF;
+        if (imm & 0x2000000) imm -= 0x4000000;
+        const std::uintptr_t target = fn + i * 4 + static_cast<std::uintptr_t>(imm * 4);
+        if ((*reinterpret_cast<const std::uint32_t *>(target) >> 26) == 0x05) continue;  // 跳板
+        if (!matchesAt(target, sig)) continue;
+        if (found && found != target) return 0;  // 不唯一
+        found = target;
+    }
+    return found;
+}
+
 using UpdatePlayerFromCameraFn = void (*)(void *camera, void *a1, void *player);
 UpdatePlayerFromCameraFn gOrig = nullptr;
 std::uintptr_t gTarget = 0;
+const char *gTargetSource = "none";
 
 // ---- 按钮线程写、游戏线程读 ----
 std::atomic<bool> gWant{false};
@@ -78,8 +135,9 @@ void drawHud() {
         return;
     }
     char l1[128], l2[128], l3[128];
-    std::snprintf(l1, sizeof l1, "SOUL %s  check:%d/%d  calls:%u", gSoul.active() ? "ON" : "off",
-                  gValidator.progress(), soul::PosValidator::kNeeded, gCalls);
+    std::snprintf(l1, sizeof l1, "SOUL %s  via:%s  check:%d/%d  calls:%u",
+                  gSoul.active() ? "ON" : "off", gTargetSource, gValidator.progress(),
+                  soul::PosValidator::kNeeded, gCalls);
     const soul::Vec3 p = gSoul.active() ? gSoul.position() : soul::Vec3{};
     std::snprintf(l2, sizeof l2, "cam %.1f %.1f %.1f  dist %.1f", p.x, p.y, p.z,
                   gSoul.active() ? gSoul.distance() : 0.f);
@@ -211,9 +269,27 @@ public:
 
     bool load() {
         auto &log = self().getLogger();
-        gTarget = pl::memory::resolveSignature(kSigUpdatePlayerFromCamera, kLib);
+        // 1) 逆向接口：RTTI → 系统适配器 vtable 槽 6（tick）→ tick 里调用的、
+        //    且字节符合签名的那个函数（就地比对，不扫整个库）
+        std::uintptr_t viaRtti = 0;
+        const std::uintptr_t tick = pl::memory::resolveVtableFunction(kAdapterRtti, kAdapterTickSlot, kLib);
+        if (tick) viaRtti = findCalleeInTick(tick, kTickScanBytes, kSigUpdatePlayerFromCamera);
+        // 2) 字节签名，用来核对
+        const std::uintptr_t viaSig = pl::memory::resolveSignature(kSigUpdatePlayerFromCamera, kLib);
+        log.info("UpdatePlayerFromCamera: adapter tick {:#x}, via rtti {:#x}, via sig {:#x}",
+                 static_cast<unsigned long long>(tick), static_cast<unsigned long long>(viaRtti),
+                 static_cast<unsigned long long>(viaSig));
+
+        if (viaRtti && viaSig && viaRtti != viaSig) {
+            // 两条路不一致：不冒险，功能关闭
+            log.error("rtti and signature disagree, freecam disabled");
+            gTargetSource = "conflict";
+            return true;
+        }
+        gTarget = viaRtti ? viaRtti : viaSig;
+        gTargetSource = viaRtti && viaSig ? "rtti+sig" : viaRtti ? "rtti" : viaSig ? "sig" : "none";
         if (!gTarget) {
-            log.error("UpdatePlayerFromCamera signature not found (game version changed?)");
+            log.error("UpdatePlayerFromCamera not found (game version changed?)");
             return true;  // 不阻塞游戏启动，只是功能不可用
         }
         const int rc = pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(gTarget),

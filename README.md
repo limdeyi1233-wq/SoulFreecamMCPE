@@ -21,7 +21,7 @@
 
 | 东西 | 状态 |
 |---|---|
-| `UpdatePlayerFromCamera` 签名（VA `0x8a42900`） | ✅ 唯一命中 |
+| `UpdatePlayerFromCamera`（VA `0x8a42900`） | ✅ 用逆向接口定位：RTTI 系统适配器 vtable 槽 6 → tick 里的调用；再和全库签名互相核对 |
 | `Camera+0x28` 朝向四元数 | ✅ 已从反汇编确认 |
 | `Camera+0x18` 位置 | ⚠ 推测，运行时会先校验 30 帧 |
 
@@ -30,10 +30,11 @@
 ## 屏幕左上角的诊断文字
 
 ```
-SOUL off  check:30/30  calls:1234
+SOUL off  via:rtti+sig  check:30/30  calls:1234
 cam 0.0 0.0 0.0  dist 0.0
 ```
 
+- `via` = 函数是怎么找到的：`rtti+sig` 最好；`conflict` 说明两条路结果不一致，功能已自动关闭
 - `calls` 一直涨 = hook 接上了
 - `check` 到 30/30 才能出窍；一直卡在 0 或 1 说明 `+0x18` 不是位置，截图发出来
 - 出窍后画面不动 = 游戏在这个函数之后又重算了相机位置，需要换 hook 点
