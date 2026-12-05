@@ -14,7 +14,8 @@ Minecraft 基岩版 Android 原生模组，通过 **LeviLauncher + preloader-and
 ## 当前状态（2026-12-05）
 
 - **v0.4.0 已在平板测通**，能出窍飞行。
-- v0.5.0（待真机测）：HUD 显示身体偏移 `body drift`；回到身体改为平滑飞回（docs/静态分析补充.md 第 8 节）。
+- v0.5.0 真机：身体仍会往前走（清输入太晚）。
+- v0.6.0（待真机测）：hook `ClientInputUpdateSystemInternal` 槽 6，输入一写好就截走（第 9 节）。
 - 代码在分支 `rewrite/soul-freecam`（PR #2，未合并）。旧 PR #1（`fix/freecam-camera-hook`）作废，可关闭。
 - `main` 上是旧版（鞘翅/早期灵魂出窍），只作历史参考。
 
@@ -39,6 +40,7 @@ Minecraft 基岩版 Android 原生模组，通过 **LeviLauncher + preloader-and
 | 相机位置写入 | `CameraComponent+0x38`（同游戏 CameraFlyMoveSystem `0x11e73fec`） |
 | 移动输入 | CameraAPI vtable 槽 8 → `getMoveInput(ClientInstance&)` |
 | ClientInstance | vtable 槽 24（update）`0x9b7b418`；槽 31 getLocalPlayer `0x9b7f7b0` |
+| 截输入 | `ClientInputUpdateSystemInternal` vtable 槽 6 `0x9c50cd4`（唯一写 MoveInput+0x24 的系统）；派生跳/潜行位 `+0x60` 位 2/3 |
 | 写回时机 | 9 个写 CameraComponent 的相机系统 tick（各自 vtable 槽 6）之后再写一次 |
 | `/fc` | `LoopbackPacketSender` vtable `0x13b3b790` 槽 3 `send` `0xcc89f38`，拦 id `0x4d` CommandRequestPacket |
 

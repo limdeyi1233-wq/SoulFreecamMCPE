@@ -2,7 +2,7 @@
   "type": "preload-native",
   "name": "灵魂出窍",
   "author": "lim",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "entry": "libsoul_freecam.so",
   "minecraft_versions": []
 }

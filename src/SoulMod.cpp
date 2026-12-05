@@ -27,6 +27,8 @@
 //       CameraAPI vtable 槽 8（0x8a3d730）第一个 BL = getMoveInput(ClientInstance&)（0xa429c68）
 //       组件 +0x24/+0x28 = 移动向量，+0x00 位集：bit7 跳，bit0 潜行
 //     读完把这些清零，身体就收不到移动输入
+//     v0.6.0：清零挪到 ClientInputUpdateSystemInternal（唯一写移动向量的系统）tick 之后，
+//     在 UpdatePlayerFromCamera 里清太晚，身体已经走了
 //     ClientInstance 指针来自 hook ClientInstance vtable 槽 24（update）
 #include <array>
 #include <atomic>
@@ -80,6 +82,16 @@ constexpr std::size_t kMoveInputFlags = 0x00;
 constexpr std::size_t kMoveInputVec = 0x24;
 constexpr unsigned kBitJump = 7;
 constexpr unsigned kBitSneak = 0;
+// MoveInputComponent+0x60：16 位一组的「派生」标志（写 0xbd82618 / 读 0xbd825f8，基址 +0x60）。
+// ClientInputUpdateSystemInternal 里：原始位 7 或 0x11 → 派生位 2；原始位 0 或 0x12 → 派生位 3
+// （0x9c54678..0x9c546d4）。身体的跳/潜行读的是派生位，所以这两个也要清。
+constexpr std::size_t kMoveInputDerived = 0x60;
+constexpr unsigned kDerivedJump = 2;
+constexpr unsigned kDerivedSneak = 3;
+// 唯一写移动向量 +0x24/+0x28 的系统（0x9c54674: stp s0, s1, [x19, #0x24]）。
+// 它的 tick（vtable 槽 6，0x9c50cd4）跑完立刻把输入取走并清零，后面所有身体移动系统读到的都是 0。
+constexpr std::string_view kInputUpdateRtti = "31ClientInputUpdateSystemInternal";
+constexpr std::size_t kInputUpdateTickSlot = 6;
 
 // 在某个地址上就地比对字节签名（"?" 为通配），不扫整个库
 bool matchesAt(std::uintptr_t addr, std::string_view sig) {
@@ -262,7 +274,41 @@ soul::Input takeMoveInput() {
     move[0] = 0.f;
     move[1] = 0.f;
     *flags &= ~((1u << kBitJump) | (1u << kBitSneak));
+    auto *derived = reinterpret_cast<std::uint16_t *>(comp + kMoveInputDerived);
+    *derived = static_cast<std::uint16_t>(*derived & ~((1u << kDerivedJump) | (1u << kDerivedSneak)));
     return in;
+}
+
+// ---- 在输入刚写好时截走（v0.6.0）----
+// v0.5.0 真机：出窍后身体还会往前走很多格 —— 在 UpdatePlayerFromCamera 里清输入太晚，
+// 身体的移动系统已经读过了。改为 hook 写输入的那个系统，写完立刻取走。
+TickFn gOrigInputUpdate = nullptr;
+std::uintptr_t gInputUpdateTarget = 0;
+std::atomic<bool> gEatInput{false};  // 灵魂在外面（含飞回途中）时为 true
+std::mutex gCapturedMutex;
+soul::Input gCaptured{};
+std::atomic<unsigned> gInputTicks{0};
+
+void inputUpdateDetour(void *a, void *b, void *c, void *d) {
+    if (gOrigInputUpdate) gOrigInputUpdate(a, b, c, d);
+    if (!gEatInput.load(std::memory_order_relaxed)) return;
+    const soul::Input in = takeMoveInput();
+    std::lock_guard lock(gCapturedMutex);
+    gCaptured = in;
+    gInputTicks.fetch_add(1, std::memory_order_relaxed);
+}
+
+soul::Input soulInput() {
+    if (!gInputUpdateTarget) return takeMoveInput();  // hook 没装上：退回旧做法
+    takeMoveInput();  // 保险：这一帧如果又被写了也清掉（读到的值不用）
+    std::lock_guard lock(gCapturedMutex);
+    return gCaptured;
+}
+
+void setEatInput(bool on) {
+    gEatInput.store(on, std::memory_order_relaxed);
+    std::lock_guard lock(gCapturedMutex);
+    gCaptured = {};
 }
 std::atomic<float> gSpeed{8.f};
 std::atomic<float> gMaxDist{64.f};
@@ -288,12 +334,13 @@ void drawHud() {
         pl::modmenu::submitDrawCommands(kModuleId, {});
         return;
     }
-    char l1[160], l2[192], l3[128];
+    char l1[192], l2[192], l3[128];
     std::snprintf(l1, sizeof l1,
-                  "SOUL %s  via:%s  fc:%d  w:%d/%d  ci:%d mi:%d  check:%d/%d  in:%.1f %.1f %.1f  calls:%u",
+                  "SOUL %s  via:%s  fc:%d  w:%d/%d  ci:%d mi:%d iu:%d/%u  check:%d/%d  in:%.1f %.1f %.1f  calls:%u",
                   gSoul.active() ? "ON" : "off", gTargetSource, gSendTarget ? 1 : 0,
                   gWriterHooked, static_cast<int>(kCameraWriterCount),
                   gClient.load(std::memory_order_relaxed) ? 1 : 0, gGetMoveInput ? 1 : 0,
+                  gInputUpdateTarget ? 1 : 0, gInputTicks.load(std::memory_order_relaxed),
                   gValidator.progress(), soul::PosValidator::kNeeded, gLastInput.localX,
                   gLastInput.localZ, gLastInput.vertical, gCalls);
     const soul::Vec3 p = gSoul.active() ? gSoul.position() : gLastCam;
@@ -327,6 +374,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
             gSoul.stop();
             gWant.store(false, std::memory_order_relaxed);
         }
+        setEatInput(false);
         gSoulOn = false;
         gActiveCam = nullptr;
         gValidator.reset();
@@ -352,6 +400,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
             if (gValidator.ok()) {
                 gSoul.start(*pos);
                 gBody.reset();
+                setEatInput(true);
                 notice("soul: out of body");
             } else {
                 gWant.store(false, std::memory_order_relaxed);
@@ -367,6 +416,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
             gSoul.stop();
             gSoulOn = false;
             gActiveCam = nullptr;
+            setEatInput(false);
             notice("soul: back to body");
         }
     } else if (want && gSoul.returning()) {
@@ -376,7 +426,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
 
     if (gSoul.active()) {
         // 飞回途中也继续吃掉移动输入，身体要等灵魂到了才能动
-        const soul::Input in = takeMoveInput();
+        const soul::Input in = soulInput();
         gLastInput = in;
         bool arrived = false;
         if (gSoul.returning()) {
@@ -398,6 +448,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
         // 到了：这一帧起恢复正常（相机系统重新按身体算位置，身体跟视角）
         gSoulOn = false;
         gActiveCam = nullptr;
+        setEatInput(false);
         notice("soul: back to body");
     }
 
@@ -523,6 +574,17 @@ public:
         }
         log.info("camera writer systems hooked: {}/{}", gWriterHooked, kCameraWriterCount);
 
+        // 输入系统 tick（写完输入立刻截走，身体就读不到）
+        if (const std::uintptr_t t =
+                pl::memory::resolveVtableFunction(kInputUpdateRtti, kInputUpdateTickSlot, kLib)) {
+            if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(t),
+                                 reinterpret_cast<pl::memory::FuncPtr>(&inputUpdateDetour),
+                                 reinterpret_cast<pl::memory::FuncPtr *>(&gOrigInputUpdate)) == 0) {
+                gInputUpdateTarget = t;
+            }
+        }
+        log.info("ClientInputUpdateSystemInternal::tick {:#x}", static_cast<unsigned long long>(gInputUpdateTarget));
+
         // 1) 逆向接口：RTTI → 系统适配器 vtable 槽 6（tick）→ tick 里调用的、
         //    且字节符合签名的那个函数（就地比对，不扫整个库）
         std::uintptr_t viaRtti = 0;
@@ -584,6 +646,11 @@ public:
             pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gClientUpdateTarget),
                                reinterpret_cast<pl::memory::FuncPtr>(&clientUpdateDetour));
             gClientUpdateTarget = 0;
+        }
+        if (gInputUpdateTarget) {
+            pl::memory::unhook(reinterpret_cast<pl::memory::FuncPtr>(gInputUpdateTarget),
+                               reinterpret_cast<pl::memory::FuncPtr>(&inputUpdateDetour));
+            gInputUpdateTarget = 0;
         }
         for (std::size_t i = 0; i < kCameraWriterCount; ++i) {
             if (!gWriterTarget[i]) continue;
