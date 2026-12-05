@@ -64,7 +64,7 @@ SoulFreecam v0.8.0  OUT  iu:1/510  dist:64.0  look:1  spd:8 SPRINT
 - `look`：`1` 已记下出窍前的朝向，`2` 回来时已恢复，`0` 没找到（不会恢复朝向）
 - `spd`：当前速度；`SPRINT`：正在疾跑
 
-第四行（`ver:… guard:… xray:… hide:… body:… ev:… dim:…`）是新功能的状态，出问题时截图带上它。
+第四行（`ver:… guard:… m… e… xray:… t… n… hide:… body:… ev:… dim:…`）是新功能的状态，出问题时截图带上它。
 `ver:` 不是 `1.26.20 ok` 说明游戏版本不对，模组整体没有启用。
 
 遇到问题请截图（带上左上角的文字）提 Issue。

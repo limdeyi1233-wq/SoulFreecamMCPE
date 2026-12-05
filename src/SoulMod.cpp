@@ -42,6 +42,10 @@
 #include <string_view>
 #include <utility>
 
+#include <cerrno>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <pl/Mod.hpp>
 #include <pl/ModMenu.hpp>
 #include <pl/memory/Hook.hpp>
@@ -75,7 +79,7 @@ constexpr std::size_t kCameraPos = 0x38;  // CameraFlyMoveSystem 确认
 constexpr std::size_t kCameraRot = 0x28;  // 已确认
 
 constexpr const char *kModuleId = "soul_freecam";
-constexpr const char *kVersion = "0.8.0";
+constexpr const char *kVersion = "0.8.1";
 // ---- 移动输入（逆向接口）----
 constexpr std::string_view kClientInstanceRtti = "14ClientInstance";
 constexpr std::size_t kClientUpdateSlot = 24;
@@ -598,22 +602,42 @@ constexpr std::array<void *, sizeof...(I)> makeGuardDetours(std::index_sequence<
 }
 const auto kGuardDetours = makeGuardDetours(std::make_index_sequence<kGuardCount>{});
 
-std::string guardPatchName(std::size_t i) { return "soul_guard_" + std::to_string(i); }
+// v0.8.0 用 SDK 的 writeBytes 改 vtable，真机上 22 个全失败（guard:0/22）。
+// writeBytes 会把页改成 RWX；vtable 在 .data.rel.ro（文件映射），安卓对普通应用禁止把改过的
+// 文件映射页设成可执行（SELinux execmod），所以 mprotect 失败。vtable 只需要可写，不需要可执行：
+// 这里自己 mprotect 成 R+W，写完改回只读。
+std::uintptr_t gGuardOrigSlot[kGuardCount]{};
+int gGuardMismatch = 0;
+int gGuardErrno = 0;
+
+bool writeSlot(std::uintptr_t slotAddr, std::uintptr_t value) {
+    const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+    const std::uintptr_t start = slotAddr & ~(page - 1);
+    const std::size_t len = ((slotAddr + 8 + page - 1) & ~(page - 1)) - start;
+    if (mprotect(reinterpret_cast<void *>(start), len, PROT_READ | PROT_WRITE) != 0) {
+        gGuardErrno = errno;
+        return false;
+    }
+    __atomic_store_n(reinterpret_cast<std::uintptr_t *>(slotAddr), value, __ATOMIC_RELEASE);
+    mprotect(reinterpret_cast<void *>(start), len, PROT_READ);
+    return true;
+}
 
 void installGuard() {
+    gGuardMismatch = 0;
+    gGuardErrno = 0;
     for (std::size_t i = 0; i < kGuardCount; ++i) {
         const auto &p = kGuardPatches[i];
         const std::uintptr_t slotAddr = at(p.vt) + p.slot * 8;
-        const auto cur = pl::memory::readBytes(slotAddr, 8);
-        if (cur.size() != 8) continue;
-        std::uintptr_t fn = 0;
-        std::memcpy(&fn, cur.data(), 8);
-        if (fn != at(p.expect)) continue;  // 不是预期的函数就不动
+        // 基址已经由 checkGameVersion 用三个接口核对过，这块 vtable 一定在本库映射里
+        const std::uintptr_t fn = __atomic_load_n(reinterpret_cast<const std::uintptr_t *>(slotAddr), __ATOMIC_ACQUIRE);
+        if (fn != at(p.expect)) {  // 不是预期的函数就不动
+            ++gGuardMismatch;
+            continue;
+        }
         gGuardOrig[i] = reinterpret_cast<GuardFn>(fn);
-        const auto detour = reinterpret_cast<std::uintptr_t>(kGuardDetours[i]);
-        std::uint8_t bytes[8];
-        std::memcpy(bytes, &detour, 8);
-        if (pl::memory::writeBytes(slotAddr, std::span<const std::uint8_t>(bytes, 8), guardPatchName(i))) {
+        gGuardOrigSlot[i] = fn;
+        if (writeSlot(slotAddr, reinterpret_cast<std::uintptr_t>(kGuardDetours[i]))) {
             gGuardPatched[i] = true;
             ++gGuardCount;
         }
@@ -621,7 +645,10 @@ void installGuard() {
 }
 void removeGuard() {
     for (std::size_t i = 0; i < kGuardCount; ++i) {
-        if (gGuardPatched[i]) pl::memory::revertPatch(guardPatchName(i));
+        if (gGuardPatched[i]) {
+            const auto &p = kGuardPatches[i];
+            writeSlot(at(p.vt) + p.slot * 8, gGuardOrigSlot[i]);
+        }
         gGuardPatched[i] = false;
     }
     gGuardCount = 0;
@@ -633,36 +660,31 @@ void removeGuard() {
 //   3 LevelCullerManhattan（连通性剔除）、4 Shadow、5 LevelCullerNoneAsync（不做遮挡剔除）
 //   （各分支 shared_ptr 控制块的 RTTI 名）。
 // 平时请求 3：相机在实心方块里时，连通性剔除把周围都剔掉，看不到洞穴。
-// 换成 5 = 不剔除，和旁观者一样能看到。只在灵魂在方块里（及离开后 3 秒）这么做，省性能。
-// 「相机在实心方块里」直接用游戏自己算的 +0x94a（0xb7b2c24..0xb7b2cac：
-//  拿渲染相机位置 +0x614 和近平面几个角逐个查方块，任一实心就置 1）。
+// 换成 5 = 不做遮挡剔除，和旁观者一样能看到。
+// （+0x94a = 相机在实心方块里，0xb7b2c24..0xb7b2cac 算的；v0.8.0 曾只在它为 1 时换，见下。）
 constexpr std::uintptr_t kUpdateCullerVa = 0xb7b8ae4;
-constexpr std::size_t kLrpCameraInWall = 0x94a;
 constexpr std::uint32_t kCullerManhattan = 3;
 constexpr std::uint32_t kCullerNoneAsync = 5;
-constexpr float kXrayHoldSeconds = 3.f;
 using UpdateCullerFn = void (*)(void *, std::uint32_t);
 UpdateCullerFn gOrigUpdateCuller = nullptr;
 std::uintptr_t gUpdateCullerTarget = 0;
-soul::HoldTimer gXrayHold;
-std::chrono::steady_clock::time_point gXrayLast{};
 std::atomic<int> gXrayState{0};  // HUD：0 没换，1 换成了 5
+
+// v0.8.0 只在 +0x94a（相机在实心方块里）时换：真机钻到 y=5 时 xray:1/0 没换，洞穴被剔掉、
+// 露出天空色。灵魂在洞里（空气中）时 +0x94a 是 0，但连通性剔除仍然把洞穴剔掉了。
+// 改成：出窍期间一律换成 5（不做遮挡剔除，视锥剔除照常），回到身体后恢复 3。
+std::atomic<unsigned> gXrayCalls{0};
+std::atomic<int> gXrayLastType{-1};
 
 void updateCullerDetour(void *lrp, std::uint32_t type) {
     std::uint32_t t = type & 0xff;
+    gXrayCalls.fetch_add(1, std::memory_order_relaxed);
+    gXrayLastType.store(static_cast<int>(t), std::memory_order_relaxed);
     bool swapped = false;
-    if (lrp && gOut.load(std::memory_order_relaxed) && gXray.load(std::memory_order_relaxed)) {
-        const auto now = std::chrono::steady_clock::now();
-        float dt = std::chrono::duration<float>(now - gXrayLast).count();
-        if (dt > 1.f || dt < 0.f) dt = 1.f;
-        gXrayLast = now;
-        const bool inWall = (rdp<std::uint8_t>(lrp, kLrpCameraInWall) & 1) != 0;
-        if (gXrayHold.update(inWall, dt, kXrayHoldSeconds) && t == kCullerManhattan) {
-            t = kCullerNoneAsync;
-            swapped = true;
-        }
-    } else {
-        gXrayHold.reset();
+    if (lrp && gOut.load(std::memory_order_relaxed) && gXray.load(std::memory_order_relaxed) &&
+        t == kCullerManhattan) {
+        t = kCullerNoneAsync;
+        swapped = true;
     }
     gXrayState.store(swapped ? 1 : 0, std::memory_order_relaxed);
     if (gOrigUpdateCuller) gOrigUpdateCuller(lrp, t);
@@ -841,17 +863,18 @@ void drawHud() {
         pl::modmenu::submitDrawCommands(kModuleId, {});
         return;
     }
-    char l0[160], l1[192], l2[192], l3[128], l4[192];
+    char l0[160], l1[192], l2[192], l3[128], l4[256];
     // 第一行放最重要的：版本、状态、截输入次数、离身体多远（方便截图/口述）
     std::snprintf(l0, sizeof l0, "SoulFreecam v%s  %s  iu:%d/%u  dist:%.1f  look:%d  spd:%.0f%s", kVersion,
                   gSoul.returning() ? "RETURN" : gSoul.active() ? "OUT" : "off", gInputUpdateTarget ? 1 : 0,
                   gInputTicks.load(std::memory_order_relaxed), gSoul.active() ? gSoul.distance() : 0.f,
                   gLookState, gSpeed.load(std::memory_order_relaxed), gLastInput.sprint ? " SPRINT" : "");
     // 第五行：v0.8.0 新功能的诊断（装上了几个 / 现在的状态）
-    std::snprintf(l4, sizeof l4, "ver:%s  guard:%d/%d blk:%u  xray:%d/%d  hide:%d%d  body:%d/%d  ev:%d dim:%d",
-                  gVersionWhy, gGuardCount, static_cast<int>(kGuardCount),
+    std::snprintf(l4, sizeof l4, "ver:%s  guard:%d/%d m%d e%d blk:%u  xray:%d/%d t%d n%u  hide:%d%d  body:%d/%d  ev:%d dim:%d",
+                  gVersionWhy, gGuardCount, static_cast<int>(kGuardCount), gGuardMismatch, gGuardErrno,
                   gGuardBlocked.load(std::memory_order_relaxed), gUpdateCullerTarget ? 1 : 0,
-                  gXrayState.load(std::memory_order_relaxed), gHideHandTarget ? 1 : 0, gHideHudTarget ? 1 : 0,
+                  gXrayState.load(std::memory_order_relaxed), gXrayLastType.load(std::memory_order_relaxed),
+                  gXrayCalls.load(std::memory_order_relaxed), gHideHandTarget ? 1 : 0, gHideHudTarget ? 1 : 0,
                   gVisibilityTarget ? 1 : 0, gBodyTagged.load(std::memory_order_relaxed),
                   gEntityEventTarget ? 1 : 0, gStartDim);
     std::snprintf(l1, sizeof l1,
@@ -1247,7 +1270,7 @@ public:
                 .config("seeBody", "第一人称也能看到自己的身体", pl::modmenu::ConfigType::Toggle, "true")
                 .config("hideHand", "飞行时隐藏手", pl::modmenu::ConfigType::Toggle, "true")
                 .config("hideHud", "飞行时隐藏整个界面（可能连聊天按钮也藏起来）", pl::modmenu::ConfigType::Toggle, "false")
-                .config("xray", "钻进地下时能看到洞穴", pl::modmenu::ConfigType::Toggle, "true")
+                .config("xray", "出窍时能看到地下洞穴（关掉遮挡剔除，稍耗性能）", pl::modmenu::ConfigType::Toggle, "true")
                 .config("leaveOnHit", "身体被打时自动回魂", pl::modmenu::ConfigType::Toggle, "true")
                 .config("showHud", "显示诊断文字", pl::modmenu::ConfigType::Toggle, "true")
                 .onConfigChanged(onConfig)
