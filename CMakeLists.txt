@@ -9,7 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(MOD_ID "soul_freecam" CACHE STRING "模组目录名，也是运行期 id")
 set(MOD_NAME "SoulFreecam" CACHE STRING "显示名")
 set(MOD_AUTHOR "lim" CACHE STRING "作者")
-set(MOD_VERSION "0.6.2" CACHE STRING "版本")
+set(MOD_VERSION "0.7.0" CACHE STRING "版本")
 
 if(ANDROID)
     # ---------------- 手机端：真正的模组 ----------------

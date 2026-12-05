@@ -72,7 +72,7 @@ constexpr std::size_t kCameraPos = 0x38;  // CameraFlyMoveSystem 确认
 constexpr std::size_t kCameraRot = 0x28;  // 已确认
 
 constexpr const char *kModuleId = "soul_freecam";
-constexpr const char *kVersion = "0.6.2";
+constexpr const char *kVersion = "0.7.0";
 // ---- 移动输入（逆向接口）----
 constexpr std::string_view kClientInstanceRtti = "14ClientInstance";
 constexpr std::size_t kClientUpdateSlot = 24;
@@ -327,6 +327,119 @@ std::atomic<float> gSpeed{8.f};
 std::atomic<float> gMaxDist{64.f};
 std::atomic<bool> gShowHud{true};
 std::atomic<bool> gFlyBack{true};
+std::atomic<bool> gRestoreLook{true};
+
+// ---- 恢复出窍前的朝向（v0.7.0）----
+// 相机朝向的源头是 CameraDirectLookComponent（每个 0x14 字节，entt 类型哈希 0xCEB578F1）：
+//   +0x00 偏航（弧度，每帧加上 +0x08 再绕回 ±π），+0x04 俯仰，+0x08 本帧转动增量
+//   CameraDirectLookSystem::tick（0x11e6f090）每帧用它算四元数写 CameraComponent+0x28（0x11e6f30c）。
+//   游戏自己的「设相机朝向」函数 0x8a42d24 也是写这三个：0x8a43074 str wzr,[x21,#8]；0x8a43078 stp s1,s0,[x21]。
+// 怎么从 CameraComponent 指针找到同一个实体的 DirectLook：照搬游戏的 entt 查找代码
+//   注册表 = *(player+0x10)（UpdatePlayerFromCamera 0x8a42934 就这么取）
+//   注册表 +0x38/+0x40 桶数组，+0x50 节点（0x20 字节：+0 下一个、+8 哈希、+0x10 storage），+0x58 节点末尾
+//   storage +0x08/+0x10 稀疏页（每页 0x800 个），+0x20/+0x28 紧凑实体数组，+0x50 组件页（每页 0x80 个）
+//   （getMoveInput 0xa429c68；CameraDirectLookSystem 0x11e6f1bc..0x11e6f25c）
+constexpr std::uint32_t kHashCameraComponent = 0x4F6047C7u;  // 0x11e6ea08（CameraComponent 在前）
+constexpr std::uint32_t kHashDirectLook = 0xCEB578F1u;       // 0x11e6ea14、0x8a42f94
+constexpr std::size_t kCameraComponentSize = 0x118;
+constexpr std::size_t kDirectLookSize = 0x14;
+
+template <class T>
+T rdp(const void *base, std::size_t off) {
+    return *reinterpret_cast<const T *>(static_cast<const char *>(base) + off);
+}
+
+const char *findStorage(const char *reg, std::uint32_t hash) {
+    const auto begin = rdp<std::uintptr_t>(reg, 0x38);
+    const auto end = rdp<std::uintptr_t>(reg, 0x40);
+    const std::uint32_t n = static_cast<std::uint32_t>(end - begin) >> 3;
+    if (!begin || n == 0 || n > (1u << 20)) return nullptr;
+    const auto nodes = rdp<std::uintptr_t>(reg, 0x50);
+    const auto nodesEnd = rdp<std::uintptr_t>(reg, 0x58);
+    auto idx = *reinterpret_cast<const std::uint64_t *>(begin + ((n - 1) & hash) * 8);
+    for (int guard = 0; guard < 256 && idx != ~0ull; ++guard) {
+        const std::uintptr_t node = nodes + idx * 0x20;
+        if (node >= nodesEnd) return nullptr;
+        if (rdp<std::uint32_t>(reinterpret_cast<const void *>(node), 8) == hash) {
+            return rdp<const char *>(reinterpret_cast<const void *>(node), 0x10);
+        }
+        idx = rdp<std::uint64_t>(reinterpret_cast<const void *>(node), 0);
+    }
+    return nullptr;
+}
+
+// 紧凑下标 → 组件地址
+char *componentAt(const char *storage, std::uint32_t pos, std::size_t size) {
+    const auto pages = rdp<char **>(storage, 0x50);
+    if (!pages) return nullptr;
+    char *page = pages[pos >> 7];
+    return page ? page + (pos & 0x7f) * size : nullptr;
+}
+
+// 实体 → 组件地址（同 getMoveInput 的稀疏查找，含版本检查）
+char *componentOf(const char *storage, std::uint32_t entity, std::size_t size) {
+    const auto sb = rdp<std::uintptr_t>(storage, 0x08);
+    const auto se = rdp<std::uintptr_t>(storage, 0x10);
+    const std::uint32_t pageIdx = (entity >> 11) & 0x7f;
+    if (pageIdx >= (se - sb) / 8) return nullptr;
+    const auto *sparse = *reinterpret_cast<const std::uint32_t *const *>(sb + pageIdx * 8);
+    if (!sparse) return nullptr;
+    const std::uint32_t v = sparse[entity & 0x7ff];
+    if ((v ^ (entity & 0xfffc0000u)) > 0x3fffeu) return nullptr;
+    return componentAt(storage, v & 0x3ffff, size);
+}
+
+// 当前相机（CameraComponent*）所在实体的 DirectLook 组件；找不到返回 nullptr
+float *findDirectLook(const void *camera, const void *player) {
+    if (!camera || !player) return nullptr;
+    const char *reg = rdp<const char *>(player, 0x10);
+    if (!reg) return nullptr;
+    const char *camStore = findStorage(reg, kHashCameraComponent);
+    const char *dlStore = findStorage(reg, kHashDirectLook);
+    if (!camStore || !dlStore) return nullptr;
+    const auto *packed = rdp<const std::uint32_t *>(camStore, 0x20);
+    const auto packedEnd = rdp<std::uintptr_t>(camStore, 0x28);
+    if (!packed) return nullptr;
+    const std::size_t count = (packedEnd - reinterpret_cast<std::uintptr_t>(packed)) / 4;
+    for (std::size_t i = 0; i < count && i < 4096; ++i) {
+        if (componentAt(camStore, static_cast<std::uint32_t>(i), kCameraComponentSize) == camera) {
+            return reinterpret_cast<float *>(componentOf(dlStore, packed[i], kDirectLookSize));
+        }
+    }
+    return nullptr;
+}
+
+bool gHaveSavedLook = false;
+float gSavedYaw = 0.f, gSavedPitch = 0.f;
+int gLookState = 0;  // HUD：0 没找到，1 已记下，2 已恢复
+
+void saveLook(const void *camera, const void *player) {
+    gHaveSavedLook = false;
+    if (float *dl = findDirectLook(camera, player)) {
+        gSavedYaw = dl[0];
+        gSavedPitch = dl[1];
+        gHaveSavedLook = true;
+        gLookState = 1;
+    } else {
+        gLookState = 0;
+    }
+}
+
+// frac=1 精确写回；小于 1 时朝目标靠近一点（飞回途中逐帧转回去）
+void restoreLook(const void *camera, const void *player, float frac) {
+    if (!gHaveSavedLook || !gRestoreLook.load(std::memory_order_relaxed)) return;
+    float *dl = findDirectLook(camera, player);
+    if (!dl) return;
+    if (frac >= 1.f) {
+        dl[0] = gSavedYaw;
+        dl[1] = gSavedPitch;
+        dl[2] = 0.f;
+        gHaveSavedLook = false;
+        gLookState = 2;
+    } else {
+        soul::approachAngles(dl[0], dl[1], gSavedYaw, gSavedPitch, frac);
+    }
+}
 
 // ---- 只在游戏线程用 ----
 soul::Soul gSoul;
@@ -349,9 +462,10 @@ void drawHud() {
     }
     char l0[160], l1[192], l2[192], l3[128];
     // 第一行放最重要的：版本、状态、截输入次数、离身体多远（方便截图/口述）
-    std::snprintf(l0, sizeof l0, "SoulFreecam v%s  %s  iu:%d/%u  dist:%.1f", kVersion,
+    std::snprintf(l0, sizeof l0, "SoulFreecam v%s  %s  iu:%d/%u  dist:%.1f  look:%d", kVersion,
                   gSoul.returning() ? "RETURN" : gSoul.active() ? "OUT" : "off", gInputUpdateTarget ? 1 : 0,
-                  gInputTicks.load(std::memory_order_relaxed), gSoul.active() ? gSoul.distance() : 0.f);
+                  gInputTicks.load(std::memory_order_relaxed), gSoul.active() ? gSoul.distance() : 0.f,
+                  gLookState);
     std::snprintf(l1, sizeof l1,
                   "SOUL %s  via:%s  fc:%d  w:%d/%d  ci:%d mi:%d iu:%d/%u  check:%d/%d  in:%.1f %.1f %.1f  calls:%u",
                   gSoul.active() ? "ON" : "off", gTargetSource, gSendTarget ? 1 : 0,
@@ -413,7 +527,8 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
         if (want) {
             if (gValidator.ok()) {
                 gSoul.start(*pos);
-                        setEatInput(true);
+                saveLook(camera, player);
+                setEatInput(true);
                 notice("soul: out of body");
             } else {
                 gWant.store(false, std::memory_order_relaxed);
@@ -430,7 +545,10 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
             gSoulOn = false;
             gActiveCam = nullptr;
             setEatInput(false);
+            restoreLook(camera, player, 1.f);
             notice("soul: back to body");
+            if (gCalls % 6 == 0) drawHud();
+            return;  // 朝向下一帧才按写回的角度重算，这一帧别让身体转
         }
     } else if (want && gSoul.returning()) {
         gSoul.cancelReturn();  // 飞回途中又输了 /fc：接着飞
@@ -448,6 +566,8 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
             // 而游戏自己的坐标显示身体一直没动）。
             arrived = gSoul.stepReturn(gSoul.anchor(), dt);
             *pos = gSoul.position();
+            // 视角和位置一起转回去（同样的指数趋近速率）
+            if (!arrived) restoreLook(camera, player, 1.f - std::exp(-soul::ReturnSettings{}.rate * dt));
         } else {
             const soul::Settings st{gSpeed.load(std::memory_order_relaxed),
                                     gMaxDist.load(std::memory_order_relaxed)};
@@ -460,11 +580,15 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
             if (gCalls % 6 == 0) drawHud();
             return;  // 不调原函数：身体不跟着视角转
         }
-        // 到了：这一帧起恢复正常（相机系统重新按身体算位置，身体跟视角）
+        // 到了：恢复正常（相机系统重新按身体算位置，身体跟视角）。
+        // 朝向精确写回；这一帧四元数还是旧的，所以这一帧仍不调原函数，下一帧起身体按写回的朝向。
         gSoulOn = false;
         gActiveCam = nullptr;
         setEatInput(false);
+        restoreLook(camera, player, 1.f);
         notice("soul: back to body");
+        if (gCalls % 6 == 0) drawHud();
+        return;
     }
 
     if (gCalls % 6 == 0) drawHud();
@@ -528,6 +652,8 @@ void onConfig(std::string_view, std::string_view key, std::string_view value) {
     } else if (key == "maxDistance") {
         const float f = std::strtof(v.c_str(), nullptr);
         if (f > 0.f) gMaxDist.store(f, std::memory_order_relaxed);
+    } else if (key == "restoreLook") {
+        gRestoreLook.store(v == "true" || v == "1", std::memory_order_relaxed);
     } else if (key == "flyBack") {
         gFlyBack.store(v == "true" || v == "1", std::memory_order_relaxed);
     } else if (key == "showHud") {
@@ -641,6 +767,7 @@ public:
                 .onToggle(onModuleToggle)
                 .config("speed", "飞行速度（格/秒）", pl::modmenu::ConfigType::SliderFloat, "8", "1", "40")
                 .config("maxDistance", "最远距离（格）", pl::modmenu::ConfigType::SliderFloat, "64", "8", "256")
+                .config("restoreLook", "回到身体时恢复出窍前的朝向", pl::modmenu::ConfigType::Toggle, "true")
                 .config("flyBack", "回到身体时飞回去（关掉=瞬间回去）", pl::modmenu::ConfigType::Toggle, "true")
                 .config("showHud", "显示诊断文字", pl::modmenu::ConfigType::Toggle, "true")
                 .onConfigChanged(onConfig)

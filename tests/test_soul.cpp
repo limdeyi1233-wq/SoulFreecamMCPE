@@ -174,6 +174,17 @@ int main() {
         for (int i = 0; i < 100 && !arrived; ++i) arrived = so.stepReturn({0, 64, 0}, 0.1f, r);
         CHECK(arrived && near(so.position().z, 0.f));
     }
+    // 角度靠近：偏航走最短路（跨 ±π）
+    {
+        float y = 3.0f, p = 0.5f;
+        approachAngles(y, p, -3.0f, -0.5f, 1.f);
+        CHECK(near(wrapPi(y), -3.0f, 1e-4f) && near(p, -0.5f));
+        y = 3.0f;
+        approachAngles(y, p, -3.0f, -0.5f, 0.5f);  // 走 0.283 而不是 -3
+        CHECK(y > 3.0f && near(wrapPi(y - 3.0f), 0.1416f, 1e-3f));
+        CHECK(near(wrapPi(7.f), 7.f - 6.2831853f, 1e-4f));
+    }
+
     if (gFail) {
         std::printf("%d 项失败\n", gFail);
         return 1;

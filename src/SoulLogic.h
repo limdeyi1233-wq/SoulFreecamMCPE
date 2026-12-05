@@ -164,4 +164,16 @@ private:
     Vec3 mPos{};
 };
 
+// 两个角度（弧度）朝目标靠近 frac（0..1）。第一个是偏航，按最短方向绕（处理 ±π 跨界）。
+inline float wrapPi(float a) {
+    constexpr float kTwoPi = 6.28318530718f;
+    a = std::fmod(a + 3.14159265359f, kTwoPi);
+    if (a < 0.f) a += kTwoPi;
+    return a - 3.14159265359f;
+}
+inline void approachAngles(float &yaw, float &pitch, float targetYaw, float targetPitch, float frac) {
+    yaw = yaw + wrapPi(targetYaw - yaw) * frac;
+    pitch = pitch + (targetPitch - pitch) * frac;
+}
+
 }  // namespace soul

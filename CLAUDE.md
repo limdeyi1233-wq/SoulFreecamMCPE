@@ -18,6 +18,7 @@ Minecraft 基岩版 Android 原生模组，通过 **LeviLauncher + preloader-and
 - v0.6.0 真机：身体仍会走。
 - v0.6.0 真机截图：iu 工作，游戏「位置」显示身体没动；body drift 诊断是错的（第 11 节）。
 - **v0.6.2 真机通过**：出窍前、飞行中、回来后游戏「位置」都是 -39,91,180，身体不动；飞回身体正常。
+- v0.7.0（待真机测）：回到身体时恢复出窍前的朝向（CameraDirectLookComponent，第 12 节）。
 - 代码在分支 `rewrite/soul-freecam`（PR #2，未合并）。旧 PR #1（`fix/freecam-camera-hook`）作废，可关闭。
 - `main` 上是旧版（鞘翅/早期灵魂出窍），只作历史参考。
 
@@ -43,6 +44,7 @@ Minecraft 基岩版 Android 原生模组，通过 **LeviLauncher + preloader-and
 | 移动输入 | CameraAPI vtable 槽 8 → `getMoveInput(ClientInstance&)` |
 | ClientInstance | vtable 槽 24（update）`0x9b7b418`；槽 31 getLocalPlayer `0x9b7f7b0` |
 | 截输入 | `ClientInputUpdateSystemInternal` vtable 槽 6 `0x9c50cd4`（唯一写 MoveInput+0x24 的系统）；派生跳/潜行位 `+0x60` 位 2/3 |
+| 朝向源头 | CameraDirectLookComponent（0x14 字节，哈希 `0xCEB578F1`）`+0` 偏航 `+4` 俯仰 `+8` 增量；CameraDirectLookSystem `0x11e6f090` |
 | 写回时机 | 9 个写 CameraComponent 的相机系统 tick（各自 vtable 槽 6）之后再写一次 |
 | `/fc` | `LoopbackPacketSender` vtable `0x13b3b790` 槽 3 `send` `0xcc89f38`，拦 id `0x4d` CommandRequestPacket |
 
