@@ -463,6 +463,25 @@ bool install_hooks() {
                          reinterpret_cast<pl::memory::FuncPtr *>(&gOrigPerspective));
     }
 
+    // 静态诊断：不依赖任何 hook，装完就该看到这行字
+    {
+        char boot[160];
+        std::snprintf(boot, sizeof(boot), "ElytraSwap booted  c:%d u:%d t:%d p:%d",
+                      gAddrClientUpdate ? 1 : 0,
+                      gAddrUpdatePlayer ? 1 : 0,
+                      gAddrTurnDelta ? 1 : 0,
+                      gAddrPerspective ? 1 : 0);
+        pl::modmenu::DrawCommand cmd{};
+        cmd.type = pl::modmenu::DrawCommandType::Text;
+        cmd.x = 24.f;
+        cmd.y = 100.f;
+        cmd.color = 0xFF00FF00u;
+        cmd.size = 16.f;
+        cmd.text = boot;
+        std::span<const pl::modmenu::DrawCommand> one(&cmd, 1);
+        pl::modmenu::submitDrawCommands("freecam", one);
+    }
+
     logger.info("[Hooks] client={:#x} cam={:#x} persp={:#x} turn={:#x}",
                 (unsigned long long)gAddrClientUpdate,
                 (unsigned long long)gAddrUpdatePlayer,
