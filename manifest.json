@@ -1,8 +1,8 @@
 {
   "type": "preload-native",
-  "name": "ElytraSwap",
-  "author": "you",
-  "version": "0.1.0",
-  "entry": "libelytra_swap.so",
+  "name": "灵魂出窍",
+  "author": "lim",
+  "version": "0.2.0",
+  "entry": "libsoul_freecam.so",
   "minecraft_versions": []
 }
